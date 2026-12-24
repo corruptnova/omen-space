@@ -3,28 +3,33 @@ use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::OnceLock;
+/// First NVIDIA display controller under `pci_root` (`/sys/bus/pci/devices`).
+/// Reads the kernel's cached PCI ids only; it does not wake a suspended GPU.
+fn find_nvidia_dgpu_in(pci_root: &Path) -> Option<std::path::PathBuf> {
+    fs::read_dir(pci_root).ok()?.flatten().find_map(|entry| {
+        let path = entry.path();
+        let class = fs::read_to_string(path.join("class")).unwrap_or_default();
+        // Class 0x030000 (VGA) or 0x030200 (3D Controller) — ignores audio 0x040300
+        if !class.trim().starts_with("0x03") {
+            return None;
+        }
+        let vendor = fs::read_to_string(path.join("vendor")).unwrap_or_default();
+        vendor.trim().eq_ignore_ascii_case("0x10de").then_some(path)
+    })
+}
+
 fn get_nvidia_dgpu_path() -> Option<std::path::PathBuf> {
     static NVIDIA_PATH: std::sync::OnceLock<Option<std::path::PathBuf>> =
         std::sync::OnceLock::new();
     NVIDIA_PATH
-        .get_or_init(|| {
-            if let Ok(entries) = std::fs::read_dir("/sys/bus/pci/devices") {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    let class = std::fs::read_to_string(path.join("class")).unwrap_or_default();
-                    // Class 0x030000 (VGA) or 0x030200 (3D Controller) — ignores audio 0x040300
-                    if class.trim().starts_with("0x03") {
-                        let vendor =
-                            std::fs::read_to_string(path.join("vendor")).unwrap_or_default();
-                        if vendor.trim().eq_ignore_ascii_case("0x10de") {
-                            return Some(path);
-                        }
-                    }
-                }
-            }
-            None
-        })
+        .get_or_init(|| find_nvidia_dgpu_in(Path::new("/sys/bus/pci/devices")))
         .clone()
+}
+
+/// Whether an NVIDIA GPU is on the PCI bus right now. Not cached, unlike
+/// [`get_nvidia_dgpu_path`]: a GPU can be added or removed while we run.
+pub(crate) fn nvidia_dgpu_present_in(pci_root: &Path) -> bool {
+    find_nvidia_dgpu_in(pci_root).is_some()
 }
 
 /// Whether any DRM connector that belongs to the PCI device `pci_dev` reports `connected`.
