@@ -789,6 +789,14 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("macro_models_numpad_title", "小键盘宏键机型"),
     ("macro_models_numpad_sub", "宏键经由数字小键盘接线的机型采用动态 KP1–KP6 → F13–F18 映射，而非 EC 宏表"),
     ("macro_optin_legacy_title", "手动内核参数（旧版启动开关）"),
+    ("macro_calc_key_title", "计算器键动作"),
+    ("macro_calc_dialog_title", "配置计算器键"),
+    ("macro_action_default_calc", "默认（交给桌面环境）"),
+    ("macro_action_open_calculator", "打开计算器"),
+    ("macro_action_calc_hint_minimal", "精简合成器（niri/sway/Hyprland）通常未绑定 XF86Calculator，建议选择“打开计算器”直接启动 {app}。"),
+    ("macro_action_calc_hint_minimal_missing", "精简合成器（niri/sway/Hyprland）通常未绑定 XF86Calculator。请先安装计算器（如 qalculate-gtk 或 gnome-calculator）再选择“打开计算器”。"),
+    ("macro_action_calc_hint_de", "当前桌面环境通常已原生响应 XF86Calculator，保持“默认”可避免同时打开两个计算器窗口。"),
+    ("macro_action_calc_hint_other", "若桌面环境已处理 XF86Calculator 请保持“默认”；否则可选择“打开计算器”直接启动已安装的计算器。"),
 ];
 
 pub(super) fn translate(key: &str) -> Option<&'static str> {

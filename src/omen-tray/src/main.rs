@@ -732,6 +732,41 @@ fn spawn_custom_command(command: &str) {
     }
 }
 
+fn spawn_calculator() {
+    let Some(bin) = omen_types::hotkey_actions::detect_installed_calculator() else {
+        warn!("No supported calculator binary found in PATH");
+        if let Ok(mut child) = Command::new("notify-send")
+            .arg("OMEN Space")
+            .arg("No calculator app found. Install qalculate-gtk, gnome-calculator, kcalc, or another supported calculator.")
+            .arg("-i")
+            .arg("accessories-calculator")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        return;
+    };
+    match Command::new(bin)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(mut child) => {
+            info!("Launched calculator '{}' (pid {})", bin, child.id());
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(e) => error!("Failed to launch calculator '{}': {}", bin, e),
+    }
+}
+
 async fn cycle_power_profile() {
     let cur = fetch_power_profile()
         .await
@@ -756,8 +791,6 @@ async fn dispatch_hotkey_action(key_name: &str) {
 
     let cfg = HotkeyActionsConfig::load_from_user_settings();
     let Some(action) = cfg.action_for_key(key_name) else {
-        // "calc" (and unknown keys) fall through so the desktop environment
-        // opens the system calculator natively.
         return;
     };
 
@@ -767,6 +800,7 @@ async fn dispatch_hotkey_action(key_name: &str) {
                 info!("OMEN key detected, launching GUI...");
                 spawn_gui();
             }
+            // "calc" falls through so the desktop environment handles XF86Calculator natively.
         }
         HotkeyAction::OpenGui => {
             info!("Hotkey '{}' -> launching GUI...", key_name);
@@ -779,6 +813,10 @@ async fn dispatch_hotkey_action(key_name: &str) {
         HotkeyAction::CyclePowerProfile => {
             info!("Hotkey '{}' -> cycling power profile...", key_name);
             cycle_power_profile().await;
+        }
+        HotkeyAction::OpenCalculator => {
+            info!("Hotkey '{}' -> launching calculator...", key_name);
+            spawn_calculator();
         }
         HotkeyAction::RunCommand { command } => {
             info!("Hotkey '{}' -> running custom command...", key_name);

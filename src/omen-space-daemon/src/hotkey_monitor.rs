@@ -163,24 +163,25 @@ pub(crate) fn resolve_hotkey_for_device(
     }
 }
 
-/// Whether `name` repeats the last debounced hotkey within 250 ms. Some boards
-/// can report one press on two devices (e.g. the keyboard and `hp-wmi`), which
-/// must not toggle the overlay or run the OMEN key action twice.
-pub(crate) fn is_duplicate_press(
-    last: &mut Option<(&'static str, Instant)>,
-    name: &'static str,
+const KEY_DEBOUNCE_WINDOW: Duration = Duration::from_millis(250);
+
+/// Returns `true` when `key` is outside its debounce window and updates the
+/// timestamp. Used across all listened `/dev/input/event*` devices so virtual
+/// keyboards (`keyd`, dictation bridges, etc.) and dual-reporting firmware
+/// (`hp-wmi` + keyboard) do not emit duplicate signals for a single press.
+pub(crate) fn should_emit_key(
+    last_emits: &mut HashMap<&'static str, Instant>,
+    key: &'static str,
     now: Instant,
+    window: Duration,
 ) -> bool {
-    if !matches!(name, "overlay" | "omen") {
-        return false;
+    if let Some(prev) = last_emits.get(key) {
+        if now.duration_since(*prev) < window {
+            return false;
+        }
     }
-    if last.is_some_and(|(prev_name, prev)| {
-        prev_name == name && now.duration_since(prev) < Duration::from_millis(250)
-    }) {
-        return true;
-    }
-    *last = Some((name, now));
-    false
+    last_emits.insert(key, now);
+    true
 }
 
 /// `~/.config/omenspace/settings.json` of the active graphical user.
@@ -340,12 +341,13 @@ impl HotkeyMonitor {
             let mut join_set = tokio::task::JoinSet::new();
             let shared_mods: Arc<Mutex<SharedModState>> =
                 Arc::new(Mutex::new(SharedModState::default()));
-            let last_emit: Arc<Mutex<Option<(&'static str, Instant)>>> = Arc::new(Mutex::new(None));
+            let last_key_emit: Arc<Mutex<HashMap<&'static str, Instant>>> =
+                Arc::new(Mutex::new(HashMap::new()));
             for (device_id, (path, traits)) in matching_devices.into_iter().enumerate() {
                 let conn = connection.clone();
                 let binding = binding.clone();
                 let shared_mods = shared_mods.clone();
-                let last_emit = last_emit.clone();
+                let last_key_emit = last_key_emit.clone();
                 join_set.spawn(async move {
                     let Ok(file) = std::fs::OpenOptions::new()
                         .read(true)
@@ -409,11 +411,12 @@ impl HotkeyMonitor {
                                                 &spec,
                                                 traits,
                                             ) {
-                                                let duplicate = last_emit
-                                                    .lock()
-                                                    .map(|mut last| is_duplicate_press(&mut last, name, Instant::now()))
-                                                    .unwrap_or(false);
-                                                if duplicate {
+                                                let debounced = if let Ok(mut guard) = last_key_emit.lock() {
+                                                    !should_emit_key(&mut guard, name, Instant::now(), KEY_DEBOUNCE_WINDOW)
+                                                } else {
+                                                    false
+                                                };
+                                                if debounced {
                                                     continue;
                                                 }
                                                 info!("HotkeyMonitor: Detected Hotkey / Macro Key: {}", name);
@@ -454,5 +457,42 @@ impl HotkeyMonitor {
             join_set.abort_all();
             tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_emit_key_debounces_per_key() {
+        let mut last = HashMap::new();
+        let t0 = Instant::now();
+        let window = Duration::from_millis(250);
+
+        // First press of "calc" emits; duplicate within window is suppressed.
+        assert!(should_emit_key(&mut last, "calc", t0, window));
+        assert!(!should_emit_key(
+            &mut last,
+            "calc",
+            t0 + Duration::from_millis(80),
+            window
+        ));
+
+        // A different key pressed inside "calc"'s window still emits.
+        assert!(should_emit_key(
+            &mut last,
+            "omen",
+            t0 + Duration::from_millis(100),
+            window
+        ));
+
+        // After the window expires, "calc" emits again.
+        assert!(should_emit_key(
+            &mut last,
+            "calc",
+            t0 + Duration::from_millis(260),
+            window
+        ));
     }
 }

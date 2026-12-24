@@ -790,6 +790,14 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("macro_models_numpad_title", "Teclas macro basadas en teclado numérico"),
     ("macro_models_numpad_sub", "Las placas cuyas teclas macro se cablean por el teclado numérico usan una reasignación dinámica KP1–KP6 → F13–F18 en lugar de la tabla macro EC"),
     ("macro_optin_legacy_title", "Parámetro de kernel manual (opción de arranque heredada)"),
+    ("macro_calc_key_title", "Acción de la tecla Calculadora"),
+    ("macro_calc_dialog_title", "Configurar tecla Calculadora"),
+    ("macro_action_default_calc", "Predeterminado (entorno de escritorio)"),
+    ("macro_action_open_calculator", "Abrir calculadora"),
+    ("macro_action_calc_hint_minimal", "Los compositores minimalistas (niri/sway/Hyprland) no suelen enlazar XF86Calculator. Elige «Abrir calculadora» para iniciar {app} directamente."),
+    ("macro_action_calc_hint_minimal_missing", "Los compositores minimalistas (niri/sway/Hyprland) no suelen enlazar XF86Calculator. Instala una calculadora (p. ej., qalculate-gtk o gnome-calculator) y elige «Abrir calculadora»."),
+    ("macro_action_calc_hint_de", "Este entorno de escritorio suele gestionar XF86Calculator de forma nativa. Mantener Predeterminado evita abrir dos ventanas."),
+    ("macro_action_calc_hint_other", "Mantén Predeterminado si tu escritorio gestiona XF86Calculator o elige «Abrir calculadora» para iniciar una calculadora instalada directamente."),
 ];
 
 pub(super) fn translate(key: &str) -> Option<&'static str> {

@@ -790,6 +790,14 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("macro_models_numpad_title", "Sayısal tuş takımı tabanlı makro tuşları"),
     ("macro_models_numpad_sub", "Makro tuşları sayısal tuş takımı üzerinden bağlanan anakartlar EC makro tablosu yerine dinamik KP1–KP6 → F13–F18 eşlemesi kullanır"),
     ("macro_optin_legacy_title", "Elle çekirdek parametresi (eski önyükleme anahtarı)"),
+    ("macro_calc_key_title", "Hesap Makinesi Tuşu Eylemi"),
+    ("macro_calc_dialog_title", "Hesap Makinesi Tuşunu Yapılandır"),
+    ("macro_action_default_calc", "Varsayılan (Masaüstü Ortamı)"),
+    ("macro_action_open_calculator", "Hesap Makinesini Aç"),
+    ("macro_action_calc_hint_minimal", "Minimal birleştiriciler (niri/sway/Hyprland) genellikle XF86Calculator bağlamaz. {app} uygulamasını doğrudan başlatmak için \"Hesap Makinesini Aç\"ı seçin."),
+    ("macro_action_calc_hint_minimal_missing", "Minimal birleştiriciler (niri/sway/Hyprland) genellikle XF86Calculator bağlamaz. Bir hesap makinesi (ör. qalculate-gtk veya gnome-calculator) kurup \"Hesap Makinesini Aç\"ı seçin."),
+    ("macro_action_calc_hint_de", "Bu masaüstü ortamı genellikle XF86Calculator tuşunu yerel olarak işler. Varsayılanı korumak iki pencere açılmasını önler."),
+    ("macro_action_calc_hint_other", "Masaüstü ortamınız XF86Calculator işliyorsa Varsayılanı koruyun; aksi halde kurulu bir hesap makinesini başlatmak için \"Hesap Makinesini Aç\"ı seçin."),
 ];
 
 pub(super) fn translate(key: &str) -> Option<&'static str> {

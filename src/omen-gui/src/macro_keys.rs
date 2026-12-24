@@ -31,6 +31,54 @@ struct SharedState {
     action_btns: RefCell<Vec<glib::WeakRef<gtk::Button>>>,
     clear_btns: RefCell<Vec<glib::WeakRef<gtk::Button>>>,
     omen_row: RefCell<Option<glib::WeakRef<adw::ActionRow>>>,
+    calc_row: RefCell<Option<glib::WeakRef<adw::ActionRow>>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActionKeyKind {
+    Omen,
+    Calc,
+    PKey,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CalcDesktopKind {
+    MinimalCompositor,
+    FullDesktop,
+    Other,
+}
+
+fn classify_desktop_for_calc(xdg_current_desktop: &str) -> CalcDesktopKind {
+    for token in xdg_current_desktop
+        .split(':')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    {
+        if matches!(
+            token.as_str(),
+            "niri" | "sway" | "hyprland" | "river" | "labwc" | "qtile" | "i3" | "bspwm"
+        ) {
+            return CalcDesktopKind::MinimalCompositor;
+        }
+        if matches!(
+            token.as_str(),
+            "gnome" | "ubuntu" | "kde" | "plasma" | "xfce" | "cinnamon" | "mate" | "budgie"
+        ) {
+            return CalcDesktopKind::FullDesktop;
+        }
+    }
+    CalcDesktopKind::Other
+}
+
+fn desktop_calc_hint(xdg_current_desktop: &str, detected_app: Option<&str>) -> String {
+    match classify_desktop_for_calc(xdg_current_desktop) {
+        CalcDesktopKind::MinimalCompositor => match detected_app {
+            Some(app) => i18n::t("macro_action_calc_hint_minimal").replace("{app}", app),
+            None => i18n::t("macro_action_calc_hint_minimal_missing").to_string(),
+        },
+        CalcDesktopKind::FullDesktop => i18n::t("macro_action_calc_hint_de").to_string(),
+        CalcDesktopKind::Other => i18n::t("macro_action_calc_hint_other").to_string(),
+    }
 }
 
 fn hwdb_has_board_remap(board_name: &str) -> bool {
@@ -43,18 +91,17 @@ fn hwdb_has_board_remap(board_name: &str) -> bool {
         .is_ok_and(|content| content.contains(&marker))
 }
 
-fn action_label(action: &HotkeyAction, is_omen_key: bool) -> String {
+fn action_label(action: &HotkeyAction, kind: ActionKeyKind) -> String {
     match action {
-        HotkeyAction::Default => {
-            if is_omen_key {
-                i18n::t("macro_action_default_omen").to_string()
-            } else {
-                i18n::t("macro_action_default_pkey").to_string()
-            }
-        }
+        HotkeyAction::Default => match kind {
+            ActionKeyKind::Omen => i18n::t("macro_action_default_omen").to_string(),
+            ActionKeyKind::Calc => i18n::t("macro_action_default_calc").to_string(),
+            ActionKeyKind::PKey => i18n::t("macro_action_default_pkey").to_string(),
+        },
         HotkeyAction::OpenGui => i18n::t("macro_action_open_gui").to_string(),
         HotkeyAction::ToggleOverlay => i18n::t("macro_action_toggle_overlay").to_string(),
         HotkeyAction::CyclePowerProfile => i18n::t("macro_action_cycle_power").to_string(),
+        HotkeyAction::OpenCalculator => i18n::t("macro_action_open_calculator").to_string(),
         HotkeyAction::RunCommand { command } => {
             i18n::t("macro_action_cmd_prefix").replace("{cmd}", command.trim())
         }
@@ -71,7 +118,7 @@ fn slot_title(
     if layer == 0 {
         if let Some(action) = actions.action_for_p_index(key_idx) {
             if action.is_custom_software_action() {
-                return (action_label(action, false), true);
+                return (action_label(action, ActionKeyKind::PKey), true);
             }
         }
     }
@@ -1099,6 +1146,7 @@ pub fn build_page() -> gtk::Box {
         action_btns: RefCell::new(Vec::with_capacity(MACRO_KEYS_PER_LAYER)),
         clear_btns: RefCell::new(Vec::with_capacity(MACRO_KEYS_PER_LAYER)),
         omen_row: RefCell::new(None),
+        calc_row: RefCell::new(None),
     });
 
     let refresh_rows: Rc<dyn Fn()> = {
@@ -1114,7 +1162,15 @@ pub fn build_page() -> gtk::Box {
                 .as_ref()
                 .and_then(glib::WeakRef::upgrade)
             {
-                omen_row.set_subtitle(&action_label(&actions.omen, true));
+                omen_row.set_subtitle(&action_label(&actions.omen, ActionKeyKind::Omen));
+            }
+            if let Some(calc_row) = state
+                .calc_row
+                .borrow()
+                .as_ref()
+                .and_then(glib::WeakRef::upgrade)
+            {
+                calc_row.set_subtitle(&action_label(&actions.calc, ActionKeyKind::Calc));
             }
 
             let rows = state.rows.borrow();
@@ -1153,7 +1209,10 @@ pub fn build_page() -> gtk::Box {
         .build();
     let omen_row = adw::ActionRow::builder()
         .title(i18n::t("macro_omen_key_title"))
-        .subtitle(action_label(&state.actions.borrow().omen, true))
+        .subtitle(action_label(
+            &state.actions.borrow().omen,
+            ActionKeyKind::Omen,
+        ))
         .use_markup(false)
         .build();
     omen_row.add_prefix(&row_icon("os-key-symbolic"));
@@ -1164,6 +1223,23 @@ pub fn build_page() -> gtk::Box {
     omen_row.add_suffix(&omen_action_btn);
     omen_group.add(&omen_row);
     *state.omen_row.borrow_mut() = Some(omen_row.downgrade());
+
+    let calc_row = adw::ActionRow::builder()
+        .title(i18n::t("macro_calc_key_title"))
+        .subtitle(action_label(
+            &state.actions.borrow().calc,
+            ActionKeyKind::Calc,
+        ))
+        .use_markup(false)
+        .build();
+    calc_row.add_prefix(&row_icon("os-keyboard-symbolic"));
+    let calc_action_btn = gtk::Button::builder()
+        .label(i18n::t("macro_configure_action"))
+        .valign(gtk::Align::Center)
+        .build();
+    calc_row.add_suffix(&calc_action_btn);
+    omen_group.add(&calc_row);
+    *state.calc_row.borrow_mut() = Some(calc_row.downgrade());
     page.append(&omen_group);
 
     {
@@ -1174,7 +1250,18 @@ pub fn build_page() -> gtk::Box {
             let Some(btn) = btn_w.upgrade() else {
                 return;
             };
-            open_action_dialog(&btn, ActionTarget::OmenKey, &state_c, &refresh_c);
+            open_action_dialog(&btn, ActionTarget::Omen, &state_c, &refresh_c);
+        });
+    }
+    {
+        let btn_w = calc_action_btn.downgrade();
+        let state_c = state.clone();
+        let refresh_c = refresh_rows.clone();
+        calc_action_btn.connect_clicked(move |_| {
+            let Some(btn) = btn_w.upgrade() else {
+                return;
+            };
+            open_action_dialog(&btn, ActionTarget::Calc, &state_c, &refresh_c);
         });
     }
 
@@ -1373,7 +1460,7 @@ pub fn build_page() -> gtk::Box {
                 let Some(btn) = action_w.upgrade() else {
                     return;
                 };
-                open_action_dialog(&btn, ActionTarget::PKey(key_idx), &state_c, &refresh_c);
+                open_action_dialog(&btn, ActionTarget::P(key_idx), &state_c, &refresh_c);
             });
         }
 
@@ -1973,20 +2060,26 @@ pub fn build_page() -> gtk::Box {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActionTarget {
-    OmenKey,
-    PKey(usize),
+    Omen,
+    Calc,
+    P(usize),
 }
 
 impl ActionTarget {
     fn label(self) -> String {
         match self {
-            Self::OmenKey => i18n::t("macro_omen_key_title").to_string(),
-            Self::PKey(idx) => format!("P{}", idx + 1),
+            Self::Omen => i18n::t("macro_omen_key_title").to_string(),
+            Self::Calc => i18n::t("macro_calc_key_title").to_string(),
+            Self::P(idx) => format!("P{}", idx + 1),
         }
     }
 
-    fn is_omen(self) -> bool {
-        matches!(self, Self::OmenKey)
+    fn kind(self) -> ActionKeyKind {
+        match self {
+            Self::Omen => ActionKeyKind::Omen,
+            Self::Calc => ActionKeyKind::Calc,
+            Self::P(_) => ActionKeyKind::PKey,
+        }
     }
 }
 
@@ -1997,7 +2090,10 @@ fn open_action_dialog(
     refresh: &Rc<dyn Fn()>,
 ) {
     let parent = anchor.root().and_then(|r| r.downcast::<gtk::Window>().ok());
-    let title = i18n::t("macro_action_dialog_title").replace("{key}", &target.label());
+    let title = match target {
+        ActionTarget::Calc => i18n::t("macro_calc_dialog_title").to_string(),
+        _ => i18n::t("macro_action_dialog_title").replace("{key}", &target.label()),
+    };
 
     let dialog = gtk::Window::builder()
         .title(&title)
@@ -2012,8 +2108,9 @@ fn open_action_dialog(
     let current = {
         let actions = state.actions.borrow();
         match target {
-            ActionTarget::OmenKey => actions.omen.clone(),
-            ActionTarget::PKey(idx) => actions.action_for_p_index(idx).cloned().unwrap_or_default(),
+            ActionTarget::Omen => actions.omen.clone(),
+            ActionTarget::Calc => actions.calc.clone(),
+            ActionTarget::P(idx) => actions.action_for_p_index(idx).cloned().unwrap_or_default(),
         }
     };
 
@@ -2030,16 +2127,17 @@ fn open_action_dialog(
         .build();
 
     let group = adw::PreferencesGroup::new();
-    let default_option = if target.is_omen() {
-        i18n::t("macro_action_default_omen")
-    } else {
-        i18n::t("macro_action_default_pkey")
+    let default_option = match target.kind() {
+        ActionKeyKind::Omen => i18n::t("macro_action_default_omen"),
+        ActionKeyKind::Calc => i18n::t("macro_action_default_calc"),
+        ActionKeyKind::PKey => i18n::t("macro_action_default_pkey"),
     };
     let options = gtk::StringList::new(&[
         default_option,
         i18n::t("macro_action_open_gui"),
         i18n::t("macro_action_toggle_overlay"),
         i18n::t("macro_action_cycle_power"),
+        i18n::t("macro_action_open_calculator"),
         i18n::t("macro_action_run_command"),
         i18n::t("macro_action_disabled"),
     ]);
@@ -2048,8 +2146,9 @@ fn open_action_dialog(
         HotkeyAction::OpenGui => 1,
         HotkeyAction::ToggleOverlay => 2,
         HotkeyAction::CyclePowerProfile => 3,
-        HotkeyAction::RunCommand { .. } => 4,
-        HotkeyAction::Disabled => 5,
+        HotkeyAction::OpenCalculator => 4,
+        HotkeyAction::RunCommand { .. } => 5,
+        HotkeyAction::Disabled => 6,
     };
 
     let type_row = adw::ComboRow::builder()
@@ -2061,7 +2160,7 @@ fn open_action_dialog(
 
     let cmd_row = adw::EntryRow::builder()
         .title(i18n::t("macro_action_cmd_title"))
-        .visible(initial_selected == 4)
+        .visible(initial_selected == 5)
         .build();
     if let HotkeyAction::RunCommand { command } = &current {
         cmd_row.set_text(command);
@@ -2069,14 +2168,22 @@ fn open_action_dialog(
     group.add(&cmd_row);
     body.append(&group);
 
-    let hint_text = if target.is_omen() {
-        i18n::t("macro_action_cmd_hint").to_string()
-    } else {
-        format!(
+    let hint_text = match target {
+        ActionTarget::Omen => i18n::t("macro_action_cmd_hint").to_string(),
+        ActionTarget::Calc => {
+            let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+            let detected = omen_types::hotkey_actions::detect_installed_calculator();
+            format!(
+                "{}\n{}",
+                desktop_calc_hint(&desktop, detected),
+                i18n::t("macro_action_cmd_hint")
+            )
+        }
+        ActionTarget::P(_) => format!(
             "{}\n{}",
             i18n::t("macro_action_cmd_hint"),
             i18n::t("macro_action_pkey_hint")
-        )
+        ),
     };
     let hint_lbl = gtk::Label::builder()
         .label(&hint_text)
@@ -2118,7 +2225,7 @@ fn open_action_dialog(
         let err_w = err_lbl.downgrade();
         type_row.connect_selected_notify(move |combo| {
             if let Some(cmd) = cmd_w.upgrade() {
-                cmd.set_visible(combo.selected() == 4);
+                cmd.set_visible(combo.selected() == 5);
             }
             if let Some(err) = err_w.upgrade() {
                 err.set_visible(false);
@@ -2152,7 +2259,8 @@ fn open_action_dialog(
                 1 => HotkeyAction::OpenGui,
                 2 => HotkeyAction::ToggleOverlay,
                 3 => HotkeyAction::CyclePowerProfile,
-                4 => {
+                4 => HotkeyAction::OpenCalculator,
+                5 => {
                     let cmd = cmd_w
                         .upgrade()
                         .map(|e| e.text().to_string())
@@ -2177,8 +2285,9 @@ fn open_action_dialog(
                     let actions = state_c.actions.borrow();
                     let mut candidate = actions.clone();
                     match target {
-                        ActionTarget::OmenKey => candidate.omen = new_action.clone(),
-                        ActionTarget::PKey(idx) => {
+                        ActionTarget::Omen => candidate.omen = new_action.clone(),
+                        ActionTarget::Calc => candidate.calc = new_action.clone(),
+                        ActionTarget::P(idx) => {
                             candidate.set_action_for_p_index(idx, new_action.clone());
                         }
                     }
@@ -2195,7 +2304,7 @@ fn open_action_dialog(
             }
 
             let maybe_reset_hw = match target {
-                ActionTarget::PKey(idx) if new_action.is_custom_software_action() => {
+                ActionTarget::P(idx) if new_action.is_custom_software_action() => {
                     let mut cfg = state_c.config.borrow_mut();
                     let needs_reset = cfg
                         .layers
@@ -3141,6 +3250,31 @@ mod tests {
             classify_hardware("9999", "Unknown Laptop"),
             HardwareMatchTier::VictusOrOther
         );
+    }
+
+    #[test]
+    fn classify_desktop_for_calc_detects_minimal_and_full_desktops() {
+        assert_eq!(
+            classify_desktop_for_calc("niri"),
+            CalcDesktopKind::MinimalCompositor
+        );
+        assert_eq!(
+            classify_desktop_for_calc("wlroots:sway"),
+            CalcDesktopKind::MinimalCompositor
+        );
+        assert_eq!(
+            classify_desktop_for_calc("Hyprland"),
+            CalcDesktopKind::MinimalCompositor
+        );
+        assert_eq!(
+            classify_desktop_for_calc("ubuntu:GNOME"),
+            CalcDesktopKind::FullDesktop
+        );
+        assert_eq!(
+            classify_desktop_for_calc("KDE"),
+            CalcDesktopKind::FullDesktop
+        );
+        assert_eq!(classify_desktop_for_calc(""), CalcDesktopKind::Other);
     }
 
     #[test]

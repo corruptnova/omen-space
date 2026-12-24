@@ -790,6 +790,14 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("macro_models_numpad_title", "Numpad-based macro keys"),
     ("macro_models_numpad_sub", "Boards whose macro keys are wired through the numeric keypad use a dynamic KP1–KP6 to F13–F18 remap instead of the EC macro table"),
     ("macro_optin_legacy_title", "Manual kernel parameter (legacy boot opt-in)"),
+    ("macro_calc_key_title", "Calculator Key Action"),
+    ("macro_calc_dialog_title", "Configure Calculator Key"),
+    ("macro_action_default_calc", "Default (Desktop Environment)"),
+    ("macro_action_open_calculator", "Open Calculator"),
+    ("macro_action_calc_hint_minimal", "Minimal compositors (niri/sway/Hyprland) usually do not bind XF86Calculator. Select \"Open Calculator\" to launch {app} directly."),
+    ("macro_action_calc_hint_minimal_missing", "Minimal compositors (niri/sway/Hyprland) usually do not bind XF86Calculator. Install a calculator (e.g. qalculate-gtk or gnome-calculator) and select \"Open Calculator\"."),
+    ("macro_action_calc_hint_de", "This desktop environment normally handles XF86Calculator natively. Keeping Default avoids opening two calculator windows."),
+    ("macro_action_calc_hint_other", "Keep Default if your desktop handles XF86Calculator, or choose \"Open Calculator\" to launch an installed calculator directly."),
 ];
 
 pub(super) fn translate(key: &str) -> Option<&'static str> {

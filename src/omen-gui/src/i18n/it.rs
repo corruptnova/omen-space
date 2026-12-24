@@ -790,6 +790,14 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("macro_models_numpad_title", "Tasti macro sul tastierino numerico"),
     ("macro_models_numpad_sub", "Le schede con tasti macro cablati sul tastierino numerico usano una rimappatura dinamica KP1–KP6 → F13–F18 invece della tabella macro EC"),
     ("macro_optin_legacy_title", "Parametro kernel manuale (opt-in legacy all'avvio)"),
+    ("macro_calc_key_title", "Azione tasto Calcolatrice"),
+    ("macro_calc_dialog_title", "Configura tasto Calcolatrice"),
+    ("macro_action_default_calc", "Predefinita (ambiente desktop)"),
+    ("macro_action_open_calculator", "Apri calcolatrice"),
+    ("macro_action_calc_hint_minimal", "I compositor minimali (niri/sway/Hyprland) di solito non associano XF86Calculator. Scegli «Apri calcolatrice» per avviare {app} direttamente."),
+    ("macro_action_calc_hint_minimal_missing", "I compositor minimali (niri/sway/Hyprland) di solito non associano XF86Calculator. Installa una calcolatrice (es. qalculate-gtk o gnome-calculator) e scegli «Apri calcolatrice»."),
+    ("macro_action_calc_hint_de", "Questo ambiente desktop gestisce normalmente XF86Calculator nativamente. Mantenere Predefinita evita di aprire due finestre."),
+    ("macro_action_calc_hint_other", "Mantieni Predefinita se il desktop gestisce XF86Calculator, oppure scegli «Apri calcolatrice» per avviare una calcolatrice installata direttamente."),
 ];
 
 pub(super) fn translate(key: &str) -> Option<&'static str> {

@@ -1,9 +1,10 @@
-//! Software hotkey actions for the OMEN key and P1-P6 macro keys.
+//! Software hotkey actions for the OMEN key, Calculator key, and P1-P6 macro keys.
 //!
 //! Persisted in `~/.config/omenspace/settings.json` under the
-//! `hotkey_actions` object. The calculator key is intentionally NOT
-//! configurable here: it stays native `KEY_CALC` so the desktop environment
-//! opens the system calculator.
+//! `hotkey_actions` object. `calc` defaults to [`HotkeyAction::Default`] so
+//! desktop environments with native `XF86Calculator` handling (GNOME, KDE,
+//! XFCE) keep working without double-launching, while minimal compositors
+//! (`niri`, `sway`, `Hyprland`, etc.) can opt into [`HotkeyAction::OpenCalculator`].
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -16,11 +17,54 @@ pub const MAX_CUSTOM_COMMAND_BYTES: usize = 1024;
 /// Settings key under which the actions object is stored.
 pub const SETTINGS_KEY: &str = "hotkey_actions";
 
-/// Action performed when the OMEN key or a P1-P6 macro key is pressed.
+/// Allowlist of calculator binaries launched directly (without a shell) when
+/// [`HotkeyAction::OpenCalculator`] is triggered.
+pub const CALCULATOR_ALLOWLIST: &[&str] = &[
+    "qalculate-gtk",
+    "gnome-calculator",
+    "kcalc",
+    "kalk",
+    "galculator",
+    "speedcrunch",
+    "mate-calc",
+    "xcalc",
+];
+
+/// Return the first installed executable from [`CALCULATOR_ALLOWLIST`] found in `PATH`.
+pub fn detect_installed_calculator() -> Option<&'static str> {
+    let path_var = std::env::var_os("PATH")?;
+    detect_calculator_in_paths(&path_var)
+}
+
+fn detect_calculator_in_paths(path_var: &std::ffi::OsStr) -> Option<&'static str> {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    for bin in CALCULATOR_ALLOWLIST {
+        for dir in std::env::split_paths(path_var) {
+            let candidate = dir.join(bin);
+            let Ok(meta) = std::fs::metadata(&candidate) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            #[cfg(unix)]
+            if meta.permissions().mode() & 0o111 == 0 {
+                continue;
+            }
+            return Some(bin);
+        }
+    }
+    None
+}
+
+/// Action performed when the OMEN key, Calculator key, or a P1-P6 macro key is pressed.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum HotkeyAction {
-    /// Hardware default: F13-F18 passthrough for P keys, launch GUI for OMEN.
+    /// Hardware/DE default: F13-F18 passthrough for P keys, launch GUI for OMEN,
+    /// desktop-environment native handling for Calculator.
     #[default]
     Default,
     /// Launch the Omen Space GUI.
@@ -29,6 +73,8 @@ pub enum HotkeyAction {
     ToggleOverlay,
     /// Cycle through the available power profiles.
     CyclePowerProfile,
+    /// Launch an installed calculator from [`CALCULATOR_ALLOWLIST`] without a shell.
+    OpenCalculator,
     /// Run a user-supplied shell command.
     RunCommand { command: String },
     /// Ignore the key press entirely.
@@ -63,11 +109,12 @@ impl HotkeyAction {
     }
 }
 
-/// Per-key software actions for the OMEN key and P1-P6.
+/// Per-key software actions for the OMEN key, Calculator key, and P1-P6.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HotkeyActionsConfig {
     pub omen: HotkeyAction,
+    pub calc: HotkeyAction,
     pub p1: HotkeyAction,
     pub p2: HotkeyAction,
     pub p3: HotkeyAction,
@@ -77,11 +124,12 @@ pub struct HotkeyActionsConfig {
 }
 
 impl HotkeyActionsConfig {
-    /// Resolve an action by key name (`"omen"`, `"p1"`..`"p6"`).
-    /// Unknown keys (including `"calc"` and `"overlay"`) return `None`.
+    /// Resolve an action by key name (`"omen"`, `"calc"`, `"p1"`..`"p6"`).
+    /// Unknown keys (including `"overlay"`) return `None`.
     pub fn action_for_key(&self, key_name: &str) -> Option<HotkeyAction> {
         match key_name.trim().to_ascii_lowercase().as_str() {
             "omen" => Some(self.omen.clone()),
+            "calc" => Some(self.calc.clone()),
             "p1" => Some(self.p1.clone()),
             "p2" => Some(self.p2.clone()),
             "p3" => Some(self.p3.clone()),
@@ -119,7 +167,7 @@ impl HotkeyActionsConfig {
     }
 
     /// Read actions from a parsed `settings.json` value, falling back to
-    /// defaults for missing or invalid entries. Each of the 7 keys is parsed
+    /// defaults for missing or invalid entries. Each key is parsed
     /// independently so one unknown/invalid action does not reset its siblings.
     pub fn from_settings(json: &Value) -> Self {
         let Some(actions) = json.get(SETTINGS_KEY).and_then(Value::as_object) else {
@@ -134,6 +182,7 @@ impl HotkeyActionsConfig {
         };
         let raw = Self {
             omen: parse("omen"),
+            calc: parse("calc"),
             p1: parse("p1"),
             p2: parse("p2"),
             p3: parse("p3"),
@@ -211,6 +260,7 @@ impl HotkeyActionsConfig {
     fn sanitized(mut self) -> Self {
         for action in [
             &mut self.omen,
+            &mut self.calc,
             &mut self.p1,
             &mut self.p2,
             &mut self.p3,
@@ -235,6 +285,7 @@ mod tests {
     fn roundtrip_settings_json() {
         let mut cfg = HotkeyActionsConfig {
             omen: HotkeyAction::OpenGui,
+            calc: HotkeyAction::OpenCalculator,
             ..Default::default()
         };
         cfg.set_action_for_p_index(0, HotkeyAction::ToggleOverlay);
@@ -264,8 +315,48 @@ mod tests {
             Some(&HotkeyAction::CyclePowerProfile)
         );
         assert_eq!(restored.action_for_key("p6"), Some(HotkeyAction::Disabled));
-        // Calculator key is not a software action.
-        assert_eq!(restored.action_for_key("calc"), None);
+        assert_eq!(
+            restored.action_for_key("calc"),
+            Some(HotkeyAction::OpenCalculator)
+        );
+        assert_eq!(restored.action_for_key("overlay"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detect_calculator_respects_allowlist_and_exec_bit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("omen-calc-detect-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Non-executable file and unknown binary are skipped.
+        let not_exec = dir.join("qalculate-gtk");
+        fs::write(&not_exec, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&not_exec, fs::Permissions::from_mode(0o644)).unwrap();
+        let unknown = dir.join("evil-calc");
+        fs::write(&unknown, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&unknown, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(detect_calculator_in_paths(dir.as_os_str()), None);
+
+        // Lower-priority executable is picked when higher-priority is absent/non-exec.
+        let gnome = dir.join("gnome-calculator");
+        fs::write(&gnome, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&gnome, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            detect_calculator_in_paths(dir.as_os_str()),
+            Some("gnome-calculator")
+        );
+
+        // Higher-priority executable wins.
+        fs::set_permissions(&not_exec, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            detect_calculator_in_paths(dir.as_os_str()),
+            Some("qalculate-gtk")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
