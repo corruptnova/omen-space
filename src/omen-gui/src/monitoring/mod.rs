@@ -231,11 +231,12 @@ fn build_dock_proc_column(icon_path: &str, title: &str, bar_class: &str) -> Dock
         .build();
     col.append(&load_bar);
 
-    // Row 3: Inline tabular telemetry readouts (Load · Power · Fan)
+    // Row 3: Inline tabular telemetry readouts (Load · Freq · Power · Fan).
+    // Non-homogeneous so short values (e.g. "14%") don't starve wider ones ("3207 MHz", "2100 RPM").
     let stats_row = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
-        .spacing(10)
-        .homogeneous(true)
+        .spacing(8)
+        .homogeneous(false)
         .build();
 
     let make_stat = |lbl: &str, initial: &str| -> (gtk::Box, gtk::Label) {

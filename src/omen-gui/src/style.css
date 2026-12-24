@@ -508,7 +508,7 @@ button.flat.os-sidebar-update-btn:active {
 }
 
 .os-dock-col {
-    padding: 2px 20px;
+    padding: 2px 16px;
 }
 
 .os-dock-col:not(:first-child) {
@@ -545,7 +545,7 @@ button.flat.os-sidebar-update-btn:active {
 
 .os-dock-val {
     color: @window_fg_color;
-    font-size: 14.5px;
+    font-size: 13px;
     font-weight: 700;
     font-feature-settings: "tnum" 1;
 }
