@@ -20,6 +20,7 @@
 
 #include <linux/acpi.h>
 #include <linux/bitops.h>
+#include <linux/delay.h>
 #include <linux/dmi.h>
 #include <linux/errno.h>
 #include <linux/init.h>
@@ -68,6 +69,8 @@ MODULE_SOFTDEP("pre: hp-wmi");
 #define HP_OMEN_BACKLIGHT_ON		0xE4
 #define HP_OMEN_BACKLIGHT_OFF		0x64
 #define HP_OMEN_RGB_BATCH_MS		12
+#define HP_OMEN_RGB_CMD_GAP_MS		20
+#define HP_OMEN_RGB_RESUME_MS		500
 #define HP_OMEN_WMI_INPUT_MIN		512
 
 struct bios_args {
@@ -351,11 +354,17 @@ module_param_named(zone_count, hp_omen_zone_count, uint, 0444);
 MODULE_PARM_DESC(zone_count,
 		 "Keyboard zone count override: 0=auto, 1=single, 4=zoned, 8=unvalidated");
 
-static void hp_omen_schedule_flush(struct hp_omen_rgb *rgb)
+static void hp_omen_schedule_flush_delay(struct hp_omen_rgb *rgb,
+					 unsigned int delay_ms)
 {
 	if (hp_omen_rgb_wq)
 		mod_delayed_work(hp_omen_rgb_wq, &rgb->work,
-				 msecs_to_jiffies(HP_OMEN_RGB_BATCH_MS));
+				 msecs_to_jiffies(delay_ms));
+}
+
+static void hp_omen_schedule_flush(struct hp_omen_rgb *rgb)
+{
+	hp_omen_schedule_flush_delay(rgb, HP_OMEN_RGB_BATCH_MS);
 }
 
 static int hp_omen_zone_brightness_set(struct led_classdev *led_cdev,
@@ -417,6 +426,7 @@ static void hp_omen_rgb_work(struct work_struct *work)
 	struct hp_omen_rgb *rgb = container_of(dwork, struct hp_omen_rgb, work);
 	bool want_on = true;
 	bool have_dirty;
+	bool wrote_brightness = false;
 	unsigned int i;
 	int ret;
 
@@ -434,6 +444,7 @@ static void hp_omen_rgb_work(struct work_struct *work)
 			if (!ret) {
 				rgb->hardware_on = true;
 				rgb->hardware_full = true;
+				wrote_brightness = true;
 			} else {
 				dev_warn_ratelimited(&rgb->pdev->dev,
 						     "failed to enable backlight: %d\n",
@@ -444,6 +455,14 @@ static void hp_omen_rgb_work(struct work_struct *work)
 
 	have_dirty = rgb->dirty;
 	if (have_dirty && (!rgb->keyboard || want_on)) {
+		/*
+		 * On EC firmware such as OMEN 17-ck0xxx (88F7), LM05 and LM03
+		 * both assert LCMC=1 and WMAA releases MUTZ before the EC clears
+		 * it. Space consecutive commands apart so the second write does
+		 * not overtake the first.
+		 */
+		if (wrote_brightness)
+			msleep(HP_OMEN_RGB_CMD_GAP_MS);
 		if (!rgb->table_valid) {
 			ret = hp_omen_read_color_table(rgb->table, rgb->use_lightbar_query);
 			if (ret) {
@@ -763,11 +782,14 @@ static void hp_omen_rgb_suspend(struct hp_omen_rgb *rgb)
 
 	cancel_delayed_work_sync(&rgb->work);
 
-	if (turn_off && !hp_omen_write_brightness(HP_OMEN_BACKLIGHT_OFF)) {
-		mutex_lock(&rgb->lock);
-		rgb->hardware_on = false;
-		rgb->hardware_full = false;
-		mutex_unlock(&rgb->lock);
+	if (turn_off) {
+		msleep(HP_OMEN_RGB_CMD_GAP_MS);
+		if (!hp_omen_write_brightness(HP_OMEN_BACKLIGHT_OFF)) {
+			mutex_lock(&rgb->lock);
+			rgb->hardware_on = false;
+			rgb->hardware_full = false;
+			mutex_unlock(&rgb->lock);
+		}
 	}
 }
 
@@ -784,7 +806,11 @@ static void hp_omen_rgb_resume(struct hp_omen_rgb *rgb)
 	rgb->dirty = BIT(rgb->zone_count) - 1;
 	mutex_unlock(&rgb->lock);
 
-	hp_omen_schedule_flush(rgb);
+	/*
+	 * Give the EC and hp-wmi resume handler time to finish before
+	 * re-issuing LM05 + LM03 backlight commands after suspend.
+	 */
+	hp_omen_schedule_flush_delay(rgb, HP_OMEN_RGB_RESUME_MS);
 }
 
 static int hp_omen_pm_notify(struct notifier_block *nb, unsigned long action,
