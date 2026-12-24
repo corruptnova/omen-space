@@ -494,6 +494,15 @@ mod tests {
         assert!(!models.is_empty());
         for m in models {
             let id = m["product_id"].as_str().unwrap_or("?");
+            // Boards without power-limit support may omit all four bounds;
+            // the resolver already falls back to the CPU SKU for these.
+            if m["supports_power_limits"] == false
+                && ["pl1_min_w", "pl1_max_w", "pl2_min_w", "pl2_max_w"]
+                    .iter()
+                    .all(|key| m[*key].is_null())
+            {
+                continue;
+            }
             let pl1_min = m["pl1_min_w"]
                 .as_u64()
                 .unwrap_or_else(|| panic!("Missing pl1_min_w on {}", id));
