@@ -19,9 +19,142 @@ pub(super) struct HistorySample {
     pub(super) throttled: bool,
 }
 
+fn chart_spec(metric: ChartMetric, max_watt: f64) -> (f64, &'static str, usize) {
+    match metric {
+        ChartMetric::Power => (max_watt.max(10.0), "W", 1usize),
+        ChartMetric::Temp => (105.0_f64, "°C", 0usize),
+        ChartMetric::Load => (100.0_f64, "%", 0usize),
+    }
+}
+
+fn sample_value(s: &HistorySample, metric: ChartMetric) -> f64 {
+    match metric {
+        ChartMetric::Power => s.power,
+        ChartMetric::Temp => s.temp,
+        ChartMetric::Load => s.load_pct,
+    }
+}
+
+fn chart_labels(hist: &[HistorySample], metric: ChartMetric, max_watt: f64) -> (String, String) {
+    let (max_val, unit, decimals) = chart_spec(metric, max_watt);
+    let peak = hist
+        .iter()
+        .map(|s| sample_value(s, metric))
+        .fold(0.0_f64, f64::max);
+    let max_lbl = format!("{:.0}{}", max_val, unit);
+    let peak_lbl = if peak > 0.0 {
+        if decimals == 1 {
+            format!("{} {:.1}{}", i18n::t("mon_peak"), peak, unit)
+        } else {
+            format!("{} {:.0}{}", i18n::t("mon_peak"), peak, unit)
+        }
+    } else {
+        String::new()
+    };
+    (max_lbl, peak_lbl)
+}
+
+/// Telemetry chart paired with native GTK (Pango) header labels so localized
+/// captions (e.g. CJK peak labels) always benefit from font fallback.
+pub(super) struct TelemetryChart {
+    pub(super) widget: gtk::Box,
+    pub(super) drawing_area: gtk::DrawingArea,
+    max_lbl: gtk::Label,
+    peak_lbl: gtk::Label,
+    history: Rc<RefCell<Vec<HistorySample>>>,
+    metric: Rc<RefCell<ChartMetric>>,
+    max_watt: f64,
+}
+
+impl TelemetryChart {
+    pub(super) fn new(
+        history: Rc<RefCell<Vec<HistorySample>>>,
+        metric: Rc<RefCell<ChartMetric>>,
+        max_watt: f64,
+        color: (f64, f64, f64),
+    ) -> Self {
+        let max_lbl = gtk::Label::builder()
+            .halign(gtk::Align::Start)
+            .hexpand(true)
+            .css_classes(["os-mon-chart-caption"])
+            .build();
+        let peak_lbl = gtk::Label::builder()
+            .halign(gtk::Align::End)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .css_classes(["os-mon-chart-caption"])
+            .build();
+        let header = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(6)
+            .build();
+        header.append(&max_lbl);
+        header.append(&peak_lbl);
+
+        let drawing_area = gtk::DrawingArea::builder()
+            .hexpand(true)
+            .height_request(98)
+            .build();
+        let h_draw = history.clone();
+        let m_draw = metric.clone();
+        drawing_area.set_draw_func(move |widget, cr, w, h| {
+            draw_telemetry_chart(
+                widget,
+                cr,
+                w,
+                h,
+                &h_draw.borrow(),
+                *m_draw.borrow(),
+                max_watt,
+                color,
+            );
+        });
+
+        let widget = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(2)
+            .hexpand(true)
+            .build();
+        widget.append(&header);
+        widget.append(&drawing_area);
+
+        let chart = Self {
+            widget,
+            drawing_area,
+            max_lbl,
+            peak_lbl,
+            history,
+            metric,
+            max_watt,
+        };
+        chart.refresh();
+        chart
+    }
+
+    pub(super) fn refresh(&self) {
+        let (max_text, peak_text) =
+            chart_labels(&self.history.borrow(), *self.metric.borrow(), self.max_watt);
+        if self.max_lbl.label() != max_text {
+            self.max_lbl.set_label(&max_text);
+        }
+        if self.peak_lbl.label() != peak_text {
+            self.peak_lbl.set_label(&peak_text);
+        }
+        self.drawing_area.queue_draw();
+    }
+
+    pub(super) fn push(&self, sample: HistorySample) {
+        {
+            let mut h = self.history.borrow_mut();
+            h.remove(0);
+            h.push(sample);
+        }
+        self.refresh();
+    }
+}
+
 pub(super) fn build_metric_switcher(
-    cpu_da: &gtk::DrawingArea,
-    gpu_da: &gtk::DrawingArea,
+    cpu_chart: &Rc<TelemetryChart>,
+    gpu_chart: &Rc<TelemetryChart>,
     active_metric: &Rc<RefCell<ChartMetric>>,
 ) -> gtk::Box {
     let metric_pill = gtk::Box::builder()
@@ -54,52 +187,18 @@ pub(super) fn build_metric_switcher(
         (&btn_load, ChartMetric::Load),
     ] {
         let m = active_metric.clone();
-        let c_da = cpu_da.clone();
-        let g_da = gpu_da.clone();
+        let c_ch = cpu_chart.clone();
+        let g_ch = gpu_chart.clone();
         btn.connect_toggled(move |b| {
             if b.is_active() {
                 *m.borrow_mut() = target;
-                c_da.queue_draw();
-                g_da.queue_draw();
+                c_ch.refresh();
+                g_ch.refresh();
             }
         });
     }
 
     metric_pill
-}
-
-pub(super) fn attach_chart_draw_callback(
-    drawing_area: &gtk::DrawingArea,
-    hist: Rc<RefCell<Vec<HistorySample>>>,
-    metric: Rc<RefCell<ChartMetric>>,
-    max_watt: f64,
-    color: (f64, f64, f64),
-) {
-    drawing_area.set_draw_func(move |widget, cr, w, h| {
-        draw_telemetry_chart(
-            widget,
-            cr,
-            w,
-            h,
-            &hist.borrow(),
-            *metric.borrow(),
-            max_watt,
-            color,
-        );
-    });
-}
-
-pub(super) fn push_history_sample(
-    history: &Rc<RefCell<Vec<HistorySample>>>,
-    sample: HistorySample,
-    drawing_area: &gtk::DrawingArea,
-) {
-    {
-        let mut h = history.borrow_mut();
-        h.remove(0);
-        h.push(sample);
-    }
-    drawing_area.queue_draw();
 }
 
 // ── Theme-Adaptive Cairo Area Chart ─────────────────────────
@@ -125,24 +224,13 @@ pub(super) fn draw_telemetry_chart(
 
     let wf = w as f64;
     let hf = h as f64;
-    let pad_t = 18.0;
+    let pad_t = 4.0;
     let pad_b = 6.0;
     let chart_h = (hf - pad_t - pad_b).max(1.0);
     let step = wf / (n - 1) as f64;
 
-    let (max_val, unit, decimals) = match metric {
-        ChartMetric::Power => (max_watt.max(10.0), "W", 1usize),
-        ChartMetric::Temp => (105.0_f64, "°C", 0usize),
-        ChartMetric::Load => (100.0_f64, "%", 0usize),
-    };
-
-    let sample_val = |s: &HistorySample| -> f64 {
-        match metric {
-            ChartMetric::Power => s.power,
-            ChartMetric::Temp => s.temp,
-            ChartMetric::Load => s.load_pct,
-        }
-    };
+    let (max_val, unit, decimals) = chart_spec(metric, max_watt);
+    let sample_val = |s: &HistorySample| sample_value(s, metric);
 
     // Transparent canvas
     cr.set_operator(gtk::cairo::Operator::Clear);
@@ -191,35 +279,8 @@ pub(super) fn draw_telemetry_chart(
         let _ = cr.stroke();
     }
 
-    // Top-left scale & peak caption
-    let peak = hist.iter().map(sample_val).fold(0.0_f64, f64::max);
-    let max_lbl = format!("{:.0}{}", max_val, unit);
-    let peak_lbl = if decimals == 1 {
-        format!("{} {:.1}{}", i18n::t("mon_peak"), peak, unit)
-    } else {
-        format!("{} {:.0}{}", i18n::t("mon_peak"), peak, unit)
-    };
-
-    cr.select_font_face(
-        "Sans",
-        gtk::cairo::FontSlant::Normal,
-        gtk::cairo::FontWeight::Normal,
-    );
-    cr.set_font_size(9.5);
-    cr.set_source_rgba(fr, fg_c, fb, 0.45);
-    cr.move_to(2.0, 11.0);
-    let _ = cr.show_text(&max_lbl);
-
-    if peak > 0.0 {
-        let tw = cr
-            .text_extents(&peak_lbl)
-            .map(|e| e.width())
-            .unwrap_or(48.0);
-        cr.move_to((wf - tw - 4.0).max(46.0), 11.0);
-        let _ = cr.show_text(&peak_lbl);
-    }
-
-    // Endpoint dot + clamped current value label
+    // Endpoint dot + clamped current value label (digits/unit only; localized
+    // peak caption is rendered above the DrawingArea via Pango GTK labels).
     let last_val = sample_val(&hist[n - 1]);
     let end_y = pad_t + chart_h * (1.0 - (last_val / max_val).clamp(0.0, 1.0));
     let val_str = if decimals == 1 {
@@ -253,4 +314,35 @@ pub(super) fn draw_telemetry_chart(
     }
     cr.arc(dot_x, end_y, 3.2, 0.0, std::f64::consts::TAU);
     let _ = cr.fill();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chart_labels_hide_zero_peak_and_format_active_metrics() {
+        let idle = [HistorySample::default()];
+        let (max_lbl, peak_lbl) = chart_labels(&idle, ChartMetric::Power, 5.0);
+        assert_eq!(max_lbl, "10W");
+        assert_eq!(peak_lbl, "");
+
+        let active = [HistorySample {
+            power: 45.24,
+            temp: 72.0,
+            load_pct: 64.0,
+            throttled: false,
+        }];
+        let (p_max, p_peak) = chart_labels(&active, ChartMetric::Power, 100.0);
+        assert_eq!(p_max, "100W");
+        assert_eq!(p_peak, format!("{} 45.2W", i18n::t("mon_peak")));
+
+        let (t_max, t_peak) = chart_labels(&active, ChartMetric::Temp, 100.0);
+        assert_eq!(t_max, "105°C");
+        assert_eq!(t_peak, format!("{} 72°C", i18n::t("mon_peak")));
+
+        let (l_max, l_peak) = chart_labels(&active, ChartMetric::Load, 100.0);
+        assert_eq!(l_max, "100%");
+        assert_eq!(l_peak, format!("{} 64%", i18n::t("mon_peak")));
+    }
 }
