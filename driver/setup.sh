@@ -258,12 +258,12 @@ remove_hpwmi_override() {
 }
 
 # ── Pre-flight build ─────────────────────────────────────────────────────────
-# Compile the module in a throwaway directory against the running kernel.
+# Compile the module in a throwaway directory against the target kernel.
 # Nothing on the system is touched; on failure we abort while the previously
 # installed driver is still intact.
 preflight_build() {
     local kver build_dir tmp log
-    kver=$(uname -r)
+    kver=$1
     build_dir="/lib/modules/$kver/build"
     [ -d "$build_dir" ] || build_dir="/usr/lib/modules/$kver/build"
     if [ ! -d "$build_dir" ]; then
@@ -289,6 +289,35 @@ preflight_build() {
 
 # ── Install ───────────────────────────────────────────────────────────────────
 
+install_other_kernels() {
+    local kver
+    for kver in "$@"; do
+        info "Installing $MODNAME for kernel $kver..."
+        # DKMS install also builds the module when no build exists for -k.
+        dkms install -m "$MODNAME" -v "$MODVER" -k "$kver" --force ||
+            error "DKMS install failed for kernel $kver."
+        depmod -a "$kver"
+    done
+}
+
+refresh_kernel_images() {
+    local kver
+    if command -v update-initramfs &>/dev/null; then
+        for kver in "$@"; do
+            update-initramfs -u -k "$kver"
+        done
+    elif command -v mkinitcpio &>/dev/null; then
+        # Presets specify image locations and may include fallback images.
+        mkinitcpio -P
+    elif command -v dracut &>/dev/null; then
+        for kver in "$@"; do
+            dracut --force --kver "$kver"
+        done
+    else
+        warn "If your system uses an initramfs, refresh it for: $*"
+    fi
+}
+
 do_install() {
     [[ $EUID -ne 0 ]] && error "This script must be run as root (use sudo)."
 
@@ -303,10 +332,25 @@ do_install() {
 
     cd "$SCRIPT_DIR"
 
-    # Prove the new source builds for the running kernel BEFORE removing the
-    # currently installed driver.  A failed build must leave the working driver
-    # in place instead of leaving the system with no RGB/fan module at all.
-    preflight_build
+    # The DKMS purge below affects every kernel, including a pending upgrade.
+    local running_kernel modules_dir kver
+    running_kernel=$(uname -r)
+    local kernels=("$running_kernel")
+    local -A seen=(["$running_kernel"]=1)
+    for modules_dir in /lib/modules/* /usr/lib/modules/*; do
+        [[ -d "$modules_dir" ]] || continue
+        kver=${modules_dir##*/}
+        [[ -z ${seen[$kver]:-} ]] || continue
+        if [[ ! -d "/lib/modules/$kver/build" && ! -d "/usr/lib/modules/$kver/build" ]]; then
+            warn "Skipping kernel $kver: headers are missing."
+        else
+            kernels+=("$kver")
+        fi
+        seen[$kver]=1
+    done
+    for kver in "${kernels[@]}"; do
+        preflight_build "$kver"
+    done
 
     # Create the source directory and copy files first so that dkms remove has a valid dkms.conf to read
     # (otherwise dkms remove fails with 'Missing the module source directory')
@@ -375,8 +419,8 @@ do_install() {
     fi
 
     dkms add -m "$MODNAME" -v "$MODVER" || true
-    dkms build   -m "$MODNAME" -v "$MODVER" --force  || error "DKMS build failed. Check logs."
-    dkms install -m "$MODNAME" -v "$MODVER" --force  || error "DKMS install failed."
+    dkms build   -m "$MODNAME" -v "$MODVER" -k "$running_kernel" --force || error "DKMS build failed. Check logs."
+    dkms install -m "$MODNAME" -v "$MODVER" -k "$running_kernel" --force || error "DKMS install failed."
 
     # Refresh module dependency database so modprobe picks up the new .ko
     depmod -a
@@ -601,6 +645,10 @@ EOF
     # hp_omen_extra provides RGB and gaming features.
     info "Configuring auto-load on boot..."
     printf 'hp_wmi\nhp_omen_extra\n' > /etc/modules-load.d/hp-omen-extra.conf
+
+    # DKMS can now use the configured signing key for the other kernels.
+    install_other_kernels "${kernels[@]:1}"
+    refresh_kernel_images "${kernels[@]}"
 
     echo ""
 }
