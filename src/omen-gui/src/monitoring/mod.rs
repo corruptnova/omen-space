@@ -792,8 +792,8 @@ struct NetPanel {
     panel: gtk::Box,
     route_badge: gtk::Label,
     history: net_chart::NetHistory,
-    throughput_chart: gtk::DrawingArea,
-    latency_chart: gtk::DrawingArea,
+    throughput_chart: net_chart::NetChart,
+    latency_chart: net_chart::NetChart,
     adapters: gtk::Box,
     /// `(adapter name, key label, value label)` of the rows in `adapters`, so a
     /// refresh only updates labels and rebuilds rows only when the list changes.
@@ -862,17 +862,21 @@ fn build_network_panel() -> NetPanel {
     // History charts: throughput (all connected adapters) and internet latency.
     let history = net_chart::new_history();
     let throughput_chart = net_chart::build_throughput_chart(history.clone());
-    throughput_chart.set_tooltip_text(Some(i18n::t("net_chart_throughput_tip")));
+    throughput_chart
+        .widget
+        .set_tooltip_text(Some(i18n::t("net_chart_throughput_tip")));
     let latency_chart = net_chart::build_latency_chart(history.clone());
-    latency_chart.set_tooltip_text(Some(i18n::t("net_chart_latency_tip")));
+    latency_chart
+        .widget
+        .set_tooltip_text(Some(i18n::t("net_chart_latency_tip")));
     let charts = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(14)
         .homogeneous(true)
         .margin_top(4)
         .build();
-    charts.append(&throughput_chart);
-    charts.append(&latency_chart);
+    charts.append(&throughput_chart.widget);
+    charts.append(&latency_chart.widget);
     panel.append(&charts);
 
     NetPanel {
