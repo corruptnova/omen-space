@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Security
+- **Accessible & bounded daemon reports (`omen-space-daemon`):** Moved root-written diagnostic, keymap, and triage bundle files out of `/tmp` into `/var/lib/omen-space-daemon/reports` (atomic `O_CREAT | O_EXCL | O_NOFOLLOW` writes, mode `0644`). This fixes `PrivateTmp=true` hiding exported files from users under systemd, closes symlink-overwrite risks on non-isolated setups such as OpenRC, sanitizes board IDs in keymap filenames, removes staging `omen-triage-*` directories after archiving while keeping only the 5 newest `.tar.gz` bundles, and adds `authz::Level::Everyday` checks to `GenerateTriageBundle` and `ExportKeymapReport`.
+
 ---
 
 ## [2.9.0] - 2026-12-20
