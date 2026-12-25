@@ -239,7 +239,7 @@ pub fn build_page() -> gtk::Box {
     );
 
     let (btn_advanced, wrap_advanced) = build_compact_mux_card(
-        &crate::asset_resolver::get_asset_path("omen-gpu-symbolic.svg"),
+        "os-gpu-symbolic",
         i18n::t("advanced_title"),
         i18n::t("advanced_mode"),
         "os-mode-balanced",
@@ -660,7 +660,7 @@ pub fn build_page() -> gtk::Box {
 
 /// Centered animated mode card matching `performance_control.rs`.
 fn build_compact_mux_card(
-    icon_path: &str,
+    icon_src: &str,
     title: &str,
     subtitle: &str,
     mode_class: &str,
@@ -683,12 +683,16 @@ fn build_compact_mux_card(
         .hexpand(true)
         .build();
     let icon = gtk::Image::builder()
-        .file(icon_path)
         .pixel_size(36)
         .halign(gtk::Align::Center)
         .valign(gtk::Align::Center)
         .css_classes(["os-mode-icon"])
         .build();
+    if icon_src.ends_with(".svg") {
+        icon.set_from_file(Some(icon_src));
+    } else {
+        icon.set_icon_name(Some(icon_src));
+    }
     center_box.append(&icon);
     center_box.append(
         &gtk::Label::builder()
