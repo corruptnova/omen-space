@@ -27,6 +27,11 @@ use zbus::interface;
 const CONFIG_PATH: &str = "/etc/omen-space/platform.json";
 const HWDB_PATH: &str = "/etc/udev/hwdb.d/90-hp-keyboard-fixes.hwdb";
 
+static HWDB_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static HWDB_RELOAD_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+static HWDB_RELOAD_PENDING: AtomicBool = AtomicBool::new(false);
+static HWDB_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 // ── Config ─────────────────────────────────────────────────────────────────────
 
 fn default_battery_start() -> u32 {
@@ -793,47 +798,99 @@ pub(crate) fn build_hwdb_rules_content_with_board(
     lines.join("\n") + "\n"
 }
 
+fn write_hwdb_file_atomic(path: &Path, content: &str) -> std::io::Result<bool> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if let Ok(existing) = std::fs::read_to_string(path) {
+        if existing == content {
+            return Ok(false);
+        }
+    }
+
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir)?;
+
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("hwdb");
+    let seq = HWDB_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(".{file_name}.{}.{}.tmp", std::process::id(), seq));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&tmp_path)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_res.map(|()| true)
+}
+
 fn write_hwdb_rules(prtsc: bool, f1: bool, extra_macro_board: Option<&str>) {
     if is_nixos() {
-        info!("NixOS detected — skipping hwdb write");
+        info!("NixOS detected - skipping hwdb write");
         return;
     }
     let content = build_hwdb_rules_content_with_board(prtsc, f1, extra_macro_board);
 
-    // Skip if unchanged
-    if let Ok(existing) = std::fs::read_to_string(HWDB_PATH) {
-        if existing == content {
-            return;
+    let changed = {
+        let _guard = HWDB_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        match write_hwdb_file_atomic(Path::new(HWDB_PATH), &content) {
+            Ok(changed) => changed,
+            Err(e) => {
+                warn!("Failed to write hwdb rules atomically to {HWDB_PATH}: {e}");
+                return;
+            }
         }
+    };
+    if !changed {
+        return;
     }
 
-    if let Some(dir) = Path::new(HWDB_PATH).parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if std::fs::write(HWDB_PATH, &content).is_ok() {
-        tokio::spawn(async {
-            if tokio::process::Command::new("systemd-hwdb")
-                .arg("update")
-                .output()
-                .await
-                .is_err()
-            {
+    // Serialize reload jobs so concurrent updates never interleave `systemd-hwdb`
+    // and `udevadm`, and coalesce bursts so the latest file on disk is always compiled.
+    HWDB_RELOAD_PENDING.store(true, Ordering::SeqCst);
+    let reload_lock = HWDB_RELOAD_LOCK.get_or_init(|| Mutex::new(()));
+    tokio::spawn(async move {
+        loop {
+            let Ok(_guard) = reload_lock.try_lock() else {
+                return;
+            };
+            while HWDB_RELOAD_PENDING.swap(false, Ordering::SeqCst) {
+                if tokio::process::Command::new("systemd-hwdb")
+                    .arg("update")
+                    .output()
+                    .await
+                    .is_err()
+                {
+                    let _ = tokio::process::Command::new("udevadm")
+                        .args(["hwdb", "--update"])
+                        .output()
+                        .await;
+                }
                 let _ = tokio::process::Command::new("udevadm")
-                    .args(["hwdb", "--update"])
+                    .args(["control", "--reload"])
                     .output()
                     .await;
+                let _ = tokio::process::Command::new("udevadm")
+                    .args(["trigger", "-s", "input"])
+                    .output()
+                    .await;
+                info!("Keyboard fixes applied via hwdb");
             }
-            let _ = tokio::process::Command::new("udevadm")
-                .args(["control", "--reload"])
-                .output()
-                .await;
-            let _ = tokio::process::Command::new("udevadm")
-                .args(["trigger", "-s", "input"])
-                .output()
-                .await;
-            info!("Keyboard fixes applied via hwdb");
-        });
-    }
+            drop(_guard);
+            if !HWDB_RELOAD_PENDING.load(Ordering::SeqCst) {
+                break;
+            }
+        }
+    });
 }
 
 // ── D-Bus interface ────────────────────────────────────────────────────────────
@@ -1736,5 +1793,34 @@ mod tests {
         assert!(lim.enabled);
         assert_eq!(lim.stop_pct, 95);
         assert_eq!(lim.start_pct, 94);
+    }
+
+    #[test]
+    fn test_write_hwdb_file_atomic_creates_replaces_and_skips_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("omen-hwdb-atomic-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("90-hp-keyboard-fixes.hwdb");
+
+        assert!(write_hwdb_file_atomic(&path, "first\n").unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first\n");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+
+        // Identical content is a no-op.
+        assert!(!write_hwdb_file_atomic(&path, "first\n").unwrap());
+
+        // Updated content replaces cleanly with no leftover temp files.
+        assert!(write_hwdb_file_atomic(&path, "second\n").unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second\n");
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["90-hp-keyboard-fixes.hwdb".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
