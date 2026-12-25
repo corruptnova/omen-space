@@ -18,6 +18,9 @@ pub(crate) const MIN_MV: i32 = -200;
 /// How far (mV) one reboot may lower the offset.
 const MAX_STEP_MV: i32 = 50;
 
+const READ_ATTEMPTS: u32 = 5;
+const READ_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
+
 #[derive(Clone, Debug)]
 pub(crate) struct BiosUndervolt {
     path: PathBuf,
@@ -34,13 +37,30 @@ impl BiosUndervolt {
         }
     }
 
-    /// The offset the BIOS has stored, or `None` if this laptop can't do it.
-    pub(crate) fn stored_mv(&self) -> Option<i32> {
-        std::fs::read_to_string(&self.path)
-            .ok()?
-            .trim()
-            .parse()
-            .ok()
+    /// The offset the BIOS has stored, or `None` if this laptop can't do it or
+    /// the driver isn't loaded. An error is neither: the BIOS has an offset, but
+    /// did not say which.
+    pub(crate) fn read(&self) -> Result<Option<i32>, String> {
+        match std::fs::read_to_string(&self.path) {
+            Ok(text) => match text.trim().parse() {
+                Ok(mv) => Ok(Some(mv)),
+                Err(e) => Err(format!("unexpected voltage offset {text:?}: {e}")),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("the BIOS did not report its voltage offset: {e}")),
+        }
+    }
+
+    /// `read`, but a BIOS that doesn't answer is asked a few more times. For
+    /// decisions about the crash guard.
+    pub(crate) async fn read_retrying(&self) -> Result<Option<i32>, String> {
+        for _ in 1..READ_ATTEMPTS {
+            if let Ok(stored) = self.read() {
+                return Ok(stored);
+            }
+            tokio::time::sleep(READ_RETRY_DELAY).await;
+        }
+        self.read()
     }
 
     /// Store an offset for the next boot. Takes the BIOS over 100 ms, so it runs
@@ -53,7 +73,7 @@ impl BiosUndervolt {
         tokio::task::spawn_blocking(move || {
             std::fs::write(&bios.path, mv.to_string())
                 .map_err(|e| format!("the BIOS refused the voltage offset: {e}"))?;
-            match bios.stored_mv() {
+            match bios.read()? {
                 Some(now) if now == mv => Ok(()),
                 now => Err(format!(
                     "the BIOS did not keep the voltage offset (wanted {mv}, reads {now:?})"
@@ -98,15 +118,15 @@ mod tests {
     #[test]
     fn no_driver_attribute_means_unsupported() {
         let bios = BiosUndervolt::at(Path::new("/nonexistent/cpu_core_voltage_offset_mv"));
-        assert_eq!(bios.stored_mv(), None);
+        assert_eq!(bios.read(), Ok(None));
     }
 
     #[test]
     fn stored_offset_is_read_from_the_driver() {
         let (path, bios) = bios_with("read", "-130\n");
-        assert_eq!(bios.stored_mv(), Some(-130));
+        assert_eq!(bios.read(), Ok(Some(-130)));
         std::fs::write(&path, "garbage\n").unwrap();
-        assert_eq!(bios.stored_mv(), None);
+        assert!(bios.read().is_err(), "not the same as unsupported");
         let _ = std::fs::remove_file(path);
     }
 
@@ -114,7 +134,7 @@ mod tests {
     async fn storing_an_offset_replaces_the_old_one() {
         let (path, bios) = bios_with("store", "-130\n");
         assert_eq!(bios.store(-125).await, Ok(()));
-        assert_eq!(bios.stored_mv(), Some(-125));
+        assert_eq!(bios.read(), Ok(Some(-125)));
         let _ = std::fs::remove_file(path);
     }
 

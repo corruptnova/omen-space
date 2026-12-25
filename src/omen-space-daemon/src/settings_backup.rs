@@ -379,7 +379,11 @@ pub fn plan_import(
     Ok(plan)
 }
 
-fn write_atomic_with_mode(path: &Path, contents: &str, mode: Option<u32>) -> std::io::Result<()> {
+pub(crate) fn write_atomic_with_mode(
+    path: &Path,
+    contents: &str,
+    mode: Option<u32>,
+) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
