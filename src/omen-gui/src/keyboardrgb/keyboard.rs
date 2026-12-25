@@ -320,6 +320,8 @@ pub fn build_interactive_keyboard(
         SelectionMode::Off
     } else if detected_mode == KeyboardMode::PerKey {
         SelectionMode::Key
+    } else if detected_mode == KeyboardMode::Victus1Zone {
+        SelectionMode::All
     } else {
         SelectionMode::Zone
     };
@@ -336,9 +338,11 @@ pub fn build_interactive_keyboard(
     let btn_zone = gtk::ToggleButton::builder()
         .label(crate::i18n::t("kb_sel_zone"))
         .active(initial_sel == SelectionMode::Zone)
+        .visible(detected_mode != KeyboardMode::Victus1Zone)
         .build();
     let btn_all = gtk::ToggleButton::builder()
         .label(crate::i18n::t("kb_sel_all"))
+        .active(initial_sel == SelectionMode::All)
         .build();
 
     // Set initial sel_mode based on supported mode and saved power state
