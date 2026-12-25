@@ -41,9 +41,9 @@ sudo ./setup.sh uninstall
 
 ### Optimized Kernels (CachyOS, Arch Clang, etc.)
 
-If your kernel was compiled with Clang/LLVM (e.g., CachyOS), the build process needs to use the same toolchain. The `setup.sh` and `Makefile` now automatically detect this by checking `/proc/version`.
+Preflight and DKMS builds read each target kernel's header-tree `.config` to select Clang or GCC. This supports systems with both Clang-built and GCC-built kernels.
 
-If the detection fails, you can force it manually with:
+If the headers lack a readable `.config` and the kernel requires Clang, set the fallback with:
 ```bash
 sudo LLVM=1 ./setup.sh
 ```

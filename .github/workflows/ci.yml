@@ -140,6 +140,9 @@ jobs:
       - name: Validate boards.json
         run: python3 -c "import json; d=json.load(open('src/omen-space-daemon/src/boards.json')); print(len(d['models']), 'models,', len(d['verified_boards']), 'verified')"
 
+      - name: Test target kernel compiler selection
+        run: bash tests/test_driver_compiler.sh
+
       - name: Run Python test suites
         run: |
           python3 tests/test_update_safety.py

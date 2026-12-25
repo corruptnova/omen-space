@@ -259,59 +259,61 @@ remove_hpwmi_override() {
 
 # ── Pre-flight build ─────────────────────────────────────────────────────────
 # Compile the module in a throwaway directory against the target kernel.
-# Nothing on the system is touched; on failure we abort while the previously
-# installed driver is still intact.
+# Check before the DKMS purge while the previously installed driver is intact.
 preflight_build() {
     local kver build_dir tmp log
     kver=$1
     build_dir="/lib/modules/$kver/build"
     [ -d "$build_dir" ] || build_dir="/usr/lib/modules/$kver/build"
     if [ ! -d "$build_dir" ]; then
-        error "Kernel headers for $kver not found ($build_dir). Install them and retry — the installed driver was left untouched."
+        warn "Kernel headers for $kver not found ($build_dir)."
+        return 1
     fi
 
-    tmp=$(mktemp -d /tmp/omen-driver-preflight.XXXXXX)
+    tmp=$(mktemp -d /tmp/omen-driver-preflight.XXXXXX) || return 1
     log="$tmp/build.log"
-    cp "$SCRIPT_DIR/Makefile" "$SCRIPT_DIR/dkms.conf" "$SCRIPT_DIR"/*.c "$tmp/"
-    cp "$SCRIPT_DIR"/*.h "$tmp/" 2>/dev/null || true
+    cp "$SCRIPT_DIR/Makefile" "$SCRIPT_DIR/dkms.conf" "$SCRIPT_DIR"/*.c "$tmp/" || return 1
+    local header
+    for header in "$SCRIPT_DIR"/*.h; do
+        [[ -f "$header" ]] || continue
+        cp "$header" "$tmp/" || return 1
+    done
 
     info "Pre-flight: test-building the driver for kernel $kver..."
-    local llvm_arg=()
-    [ "${LLVM:-0}" = "1" ] && llvm_arg=(LLVM=1)
-    if make -C "$tmp" KDIR="$build_dir" "${llvm_arg[@]}" modules >"$log" 2>&1; then
+    if make -C "$tmp" KDIR="$build_dir" modules >"$log" 2>&1; then
         ok "Pre-flight build succeeded."
         rm -rf "$tmp"
     else
         tail -n 25 "$log" >&2 || true
-        error "Pre-flight build failed (full log: $log). The installed driver was left untouched."
+        warn "Pre-flight build failed for $kver (full log: $log)."
+        return 1
     fi
 }
 
 # ── Install ───────────────────────────────────────────────────────────────────
 
-install_other_kernels() {
-    local kver
-    for kver in "$@"; do
-        info "Installing $MODNAME for kernel $kver..."
-        # DKMS install also builds the module when no build exists for -k.
-        dkms install -m "$MODNAME" -v "$MODVER" -k "$kver" --force ||
-            error "DKMS install failed for kernel $kver."
-        depmod -a "$kver"
-    done
-}
-
 refresh_kernel_images() {
-    local kver
+    local kver pkgbase pkgbase_file
     if command -v update-initramfs &>/dev/null; then
         for kver in "$@"; do
-            update-initramfs -u -k "$kver"
+            update-initramfs -u -k "$kver" ||
+                warn "Driver installed for $kver, but initramfs update failed. Retry: update-initramfs -u -k $kver"
         done
     elif command -v mkinitcpio &>/dev/null; then
-        # Presets specify image locations and may include fallback images.
-        mkinitcpio -P
+        for kver in "$@"; do
+            pkgbase_file="/usr/lib/modules/$kver/pkgbase"
+            [[ -r "$pkgbase_file" ]] || pkgbase_file="/lib/modules/$kver/pkgbase"
+            if ! pkgbase=$(cat "$pkgbase_file" 2>/dev/null) || [[ -z "$pkgbase" ]]; then
+                warn "Driver installed for $kver. Could not identify its mkinitcpio preset; refresh its initramfs manually."
+                continue
+            fi
+            mkinitcpio -p "$pkgbase" ||
+                warn "Driver installed for $kver, but initramfs update failed. Retry: mkinitcpio -p $pkgbase"
+        done
     elif command -v dracut &>/dev/null; then
         for kver in "$@"; do
-            dracut --force --kver "$kver"
+            dracut --force --kver "$kver" ||
+                warn "Driver installed for $kver, but initramfs update failed. Retry: dracut --force --kver $kver"
         done
     else
         warn "If your system uses an initramfs, refresh it for: $*"
@@ -324,32 +326,26 @@ do_install() {
     detect_distro
     install_deps
 
-    # Detect Clang-built kernel and set LLVM=1 automatically
-    if grep -iq "clang" /proc/version; then
-        info "Kernel built with Clang/LLVM detected. Automatically setting LLVM=1 for build..."
-        export LLVM=1
-    fi
-
     cd "$SCRIPT_DIR"
 
     # The DKMS purge below affects every kernel, including a pending upgrade.
     local running_kernel modules_dir kver
     running_kernel=$(uname -r)
-    local kernels=("$running_kernel")
+    preflight_build "$running_kernel" || error "Running kernel preflight failed. The installed driver was left untouched."
+    local other_kernels=() installed_kernels=("$running_kernel")
     local -A seen=(["$running_kernel"]=1)
     for modules_dir in /lib/modules/* /usr/lib/modules/*; do
         [[ -d "$modules_dir" ]] || continue
         kver=${modules_dir##*/}
         [[ -z ${seen[$kver]:-} ]] || continue
         if [[ ! -d "/lib/modules/$kver/build" && ! -d "/usr/lib/modules/$kver/build" ]]; then
-            warn "Skipping kernel $kver: headers are missing."
+            warn "Skipping kernel $kver: headers are missing. The DKMS purge removes its previous custom driver."
+        elif preflight_build "$kver"; then
+            other_kernels+=("$kver")
         else
-            kernels+=("$kver")
+            warn "Skipping kernel $kver after failed preflight. The DKMS purge removes its previous custom driver."
         fi
         seen[$kver]=1
-    done
-    for kver in "${kernels[@]}"; do
-        preflight_build "$kver"
     done
 
     # Create the source directory and copy files first so that dkms remove has a valid dkms.conf to read
@@ -647,8 +643,15 @@ EOF
     printf 'hp_wmi\nhp_omen_extra\n' > /etc/modules-load.d/hp-omen-extra.conf
 
     # DKMS can now use the configured signing key for the other kernels.
-    install_other_kernels "${kernels[@]:1}"
-    refresh_kernel_images "${kernels[@]}"
+    for kver in "${other_kernels[@]}"; do
+        if ! dkms install -m "$MODNAME" -v "$MODVER" -k "$kver" --force; then
+            warn "DKMS install failed for $kver. Its previous custom driver was removed; check the DKMS log before booting it."
+            continue
+        fi
+        depmod -a "$kver" || warn "Driver installed for $kver, but module indexing failed. Retry: depmod -a $kver"
+        installed_kernels+=("$kver")
+    done
+    refresh_kernel_images "${installed_kernels[@]}"
 
     echo ""
 }
