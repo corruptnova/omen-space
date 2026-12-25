@@ -123,15 +123,27 @@ impl HidPerKeyWizard {
 
         let json_str = serde_json::to_string_pretty(&export_data).unwrap_or_default();
 
-        // Write to system keymap dir & /tmp
-        let sys_keymap_path = format!("/etc/omen-space/keymaps/hid-perkey-map-{}.json", board_id);
-        let tmp_keymap_path = "/tmp/hid-perkey-map.json".to_string();
-
-        if let Some(parent) = Path::new(&sys_keymap_path).parent() {
-            let _ = tokio::fs::create_dir_all(parent).await;
-        }
-        let _ = tokio::fs::write(&sys_keymap_path, &json_str).await;
-        let _ = tokio::fs::write(&tmp_keymap_path, &json_str).await;
+        // Write atomically to root-owned system keymap & reports directories (never /tmp).
+        let safe_board = crate::acpi_diagnostics::sanitize_filename_segment(&board_id);
+        let keymap_filename = format!("hid-perkey-map-{safe_board}.json");
+        let _ = crate::acpi_diagnostics::write_report_atomic(
+            Path::new("/etc/omen-space/keymaps"),
+            &keymap_filename,
+            &json_str,
+        );
+        let reports_dir = Path::new(crate::acpi_diagnostics::REPORTS_DIR);
+        let report_json_path = crate::acpi_diagnostics::write_report_atomic(
+            reports_dir,
+            "hid-perkey-map.json",
+            &json_str,
+        )
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| {
+            format!(
+                "{}/hid-perkey-map.json",
+                crate::acpi_diagnostics::REPORTS_DIR
+            )
+        });
 
         // Generate Markdown table summary
         let mut md_lines = vec![
@@ -154,14 +166,17 @@ impl HidPerKeyWizard {
             }
         }
         let md_report = md_lines.join("\n");
-        let _ = tokio::fs::write("/tmp/hid-perkey-map.md", &md_report).await;
+        let report_md_path = crate::acpi_diagnostics::write_report_atomic(
+            reports_dir,
+            "hid-perkey-map.md",
+            &md_report,
+        )
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| format!("{}/hid-perkey-map.md", crate::acpi_diagnostics::REPORTS_DIR));
 
         DesktopNotifier::send_notification(
             "OMENSpace Keymap Calibration Exported",
-            &format!(
-                "Saved {} mapped keys to /tmp/hid-perkey-map.json",
-                map.len()
-            ),
+            &format!("Saved {} mapped keys to {}", map.len(), report_json_path),
             0,
         )
         .await;
@@ -171,10 +186,10 @@ impl HidPerKeyWizard {
         let board_id_clone = board_id.clone();
         let map_len = map.len();
         tokio::task::spawn_blocking(move || {
-            DesktopNotifier::open_in_user_session("/tmp/hid-perkey-map.md");
+            DesktopNotifier::open_in_user_session(&report_md_path);
             DesktopNotifier::open_github_issue(
                 &format!("[Keymap Submission] HID Per-Key RGB Map for {} ({})", product_name_clone, board_id_clone),
-                &format!("Calibrated {} physical keys for HP OMEN {} (Board ID: `{}`).\n\nPlease find the generated `/tmp/hid-perkey-map.json` attached.", map_len, product_name_clone, board_id_clone),
+                &format!("Calibrated {} physical keys for HP OMEN {} (Board ID: `{}`).\n\nPlease find the generated `{}` attached.", map_len, product_name_clone, board_id_clone, report_json_path),
             );
         });
 

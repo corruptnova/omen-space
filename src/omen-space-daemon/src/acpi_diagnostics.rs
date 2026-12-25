@@ -34,6 +34,77 @@ pub struct AcpiReport {
 
 pub struct AcpiDiagnosticRunner;
 
+pub(crate) const REPORTS_DIR: &str = "/var/lib/omen-space-daemon/reports";
+const MAX_TRIAGE_ARCHIVES: usize = 5;
+
+static REPORT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Restrict a dynamic identifier (such as a DMI board ID) to safe filename characters.
+pub(crate) fn sanitize_filename_segment(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if cleaned.is_empty() {
+        "unknown".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Write a world-readable (0644) report file atomically inside a caller-chosen
+/// directory without following symlinks on the temp file or target.
+pub(crate) fn write_report_atomic(
+    dir: &Path,
+    filename: &str,
+    contents: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+    if filename.is_empty()
+        || filename == "."
+        || filename == ".."
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains('\0')
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid report filename",
+        ));
+    }
+
+    if !dir.exists() {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o755);
+        builder.create(dir)?;
+    }
+
+    let seq = REPORT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = dir.join(format!(".{filename}.{}.{seq}.tmp", std::process::id()));
+    let final_path = dir.join(filename);
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp_path)?;
+        f.write_all(contents.as_bytes())?;
+        f.sync_all()?;
+        fs::rename(&tmp_path, &final_path)?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res.map(|()| final_path)
+}
+
 impl AcpiDiagnosticRunner {
     pub fn analyze_acpi_tables() -> AcpiReport {
         info!("Extracting and analyzing ACPI DSDT/SSDT tables for HP WMI & EC symbols...");
@@ -271,23 +342,58 @@ impl AcpiDiagnosticRunner {
     }
 
     pub fn generate_triage_bundle() -> String {
-        let timestamp = chrono_like_timestamp();
-        let bundle_dir = format!("/tmp/omen-triage-{}", timestamp);
-        let archive_path = format!("/tmp/omen-space-triage-{}.tar.gz", timestamp);
+        Self::generate_triage_bundle_in(Path::new(REPORTS_DIR))
+    }
 
-        let _ = fs::create_dir_all(&bundle_dir);
+    fn generate_triage_bundle_in(reports_root: &Path) -> String {
+        use std::os::unix::fs::DirBuilderExt;
+
+        let timestamp = chrono_like_timestamp();
+        let seq = REPORT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let bundle_name = format!("omen-triage-{}-{}-{}", timestamp, std::process::id(), seq);
+        let bundle_dir = reports_root.join(&bundle_name);
+        let archive_path = reports_root.join(format!(
+            "omen-space-triage-{}-{}-{}.tar.gz",
+            timestamp,
+            std::process::id(),
+            seq
+        ));
+
+        if !reports_root.exists() {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true).mode(0o755);
+            if let Err(e) = builder.create(reports_root) {
+                log::warn!(
+                    "Failed to create reports directory {}: {}",
+                    reports_root.display(),
+                    e
+                );
+                return String::new();
+            }
+        }
+        let mut bundle_builder = fs::DirBuilder::new();
+        bundle_builder.mode(0o755);
+        if let Err(e) = bundle_builder.create(&bundle_dir) {
+            log::warn!(
+                "Failed to create triage directory {}: {}",
+                bundle_dir.display(),
+                e
+            );
+            return String::new();
+        }
 
         // 1. Run ACPI analysis
         let acpi_report = Self::analyze_acpi_tables();
-        let _ = fs::write(
-            format!("{}/acpi-dsdt-ssdt-mapping.md", bundle_dir),
+        let _ = write_report_atomic(
+            &bundle_dir,
+            "acpi-dsdt-ssdt-mapping.md",
             &acpi_report.markdown_summary,
         );
 
         // 2. Run WMI 1000-point diagnostics
         let wmi_report = crate::wmi_diagnostics::WmiDiagnosticRunner::run_full_suite();
         if let Ok(json) = serde_json::to_string_pretty(&wmi_report) {
-            let _ = fs::write(format!("{}/wmi-1000-diagnostics.json", bundle_dir), json);
+            let _ = write_report_atomic(&bundle_dir, "wmi-1000-diagnostics.json", &json);
         }
 
         // 3. System info
@@ -301,9 +407,10 @@ impl AcpiDiagnosticRunner {
             "kernel": read_file_line("/proc/sys/kernel/osrelease"),
             "os_release": read_file_line("/etc/os-release"),
         });
-        let _ = fs::write(
-            format!("{}/system-info.json", bundle_dir),
-            serde_json::to_string_pretty(&sys_info).unwrap_or_default(),
+        let _ = write_report_atomic(
+            &bundle_dir,
+            "system-info.json",
+            &serde_json::to_string_pretty(&sys_info).unwrap_or_default(),
         );
 
         // 4. Extract journal / dmesg for hp-wmi & omen
@@ -313,7 +420,7 @@ impl AcpiDiagnosticRunner {
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
             .unwrap_or_else(|_| "Failed to collect dmesg".to_string());
-        let _ = fs::write(format!("{}/journal-hp-wmi.log", bundle_dir), dmesg_output);
+        let _ = write_report_atomic(&bundle_dir, "journal-hp-wmi.log", &dmesg_output);
 
         // 5. Generate GitHub Issue Markdown Template
         let issue_template = format!(
@@ -344,27 +451,91 @@ impl AcpiDiagnosticRunner {
             acpi_report.markdown_summary,
             timestamp
         );
-        let _ = fs::write(
-            format!("{}/github-issue-template.md", bundle_dir),
-            issue_template,
-        );
+        let _ = write_report_atomic(&bundle_dir, "github-issue-template.md", &issue_template);
 
-        // 6. Compress into .tar.gz
-        let tar_cmd = Command::new("tar")
+        // 6. Compress into .tar.gz inside the root-owned reports directory
+        let tar_ok = Command::new("tar")
             .args([
                 "-czf",
-                &archive_path,
+                &archive_path.to_string_lossy(),
                 "-C",
-                "/tmp",
-                &format!("omen-triage-{}", timestamp),
+                &reports_root.to_string_lossy(),
+                &bundle_name,
             ])
-            .output();
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
 
-        if tar_cmd.is_ok() && Path::new(&archive_path).exists() {
-            info!("Successfully generated triage bundle at {}", archive_path);
-            archive_path
+        if tar_ok && archive_path.exists() {
+            if let Err(e) = fs::remove_dir_all(&bundle_dir) {
+                log::warn!(
+                    "Failed to remove staging triage directory {}: {}",
+                    bundle_dir.display(),
+                    e
+                );
+            }
+            prune_old_triage_archives(reports_root, MAX_TRIAGE_ARCHIVES);
+            let path_str = archive_path.to_string_lossy().into_owned();
+            info!("Successfully generated triage bundle at {}", path_str);
+            path_str
         } else {
-            bundle_dir
+            let _ = fs::remove_file(&archive_path);
+            bundle_dir.to_string_lossy().into_owned()
+        }
+    }
+}
+
+fn triage_archive_sort_key(name: &str) -> Option<(u64, u64, u64)> {
+    let stem = name
+        .strip_prefix("omen-space-triage-")?
+        .strip_suffix(".tar.gz")?;
+    let mut parts = stem.split('-');
+    let ts = parts.next()?.parse::<u64>().ok()?;
+    let pid = parts
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let seq = parts
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    Some((ts, pid, seq))
+}
+
+fn prune_old_triage_archives(reports_root: &Path, keep: usize) {
+    let Ok(entries) = fs::read_dir(reports_root) else {
+        return;
+    };
+    let mut archives = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+            continue;
+        };
+        let Some(key) = triage_archive_sort_key(&name) else {
+            continue;
+        };
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        archives.push((mtime, key, name, path));
+    }
+    archives.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+    });
+    for (_, _, _, old_path) in archives.into_iter().skip(keep) {
+        if let Err(e) = fs::remove_file(&old_path) {
+            log::warn!(
+                "Failed to prune old triage archive {}: {}",
+                old_path.display(),
+                e
+            );
         }
     }
 }
@@ -394,4 +565,81 @@ fn chrono_like_timestamp() -> String {
         .unwrap_or_default()
         .as_secs();
     format!("{}", secs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn sanitize_filename_segment_strips_path_chars() {
+        assert_eq!(sanitize_filename_segment("8BD4\n"), "8BD4");
+        assert_eq!(sanitize_filename_segment("../../etc/passwd"), "etcpasswd");
+        assert_eq!(sanitize_filename_segment("  /// "), "unknown");
+        assert_eq!(sanitize_filename_segment("8A17_v2-rev"), "8A17_v2-rev");
+    }
+
+    #[test]
+    fn write_report_atomic_replaces_symlink_without_following_target() {
+        let base =
+            std::env::temp_dir().join(format!("omen-report-atomic-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let victim = base.join("victim.txt");
+        fs::write(&victim, "original").unwrap();
+
+        let reports_dir = base.join("reports");
+        fs::create_dir_all(&reports_dir).unwrap();
+        let link = reports_dir.join("report.json");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+        let out = write_report_atomic(&reports_dir, "report.json", "{\"ok\":true}").unwrap();
+        assert_eq!(out, link);
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "original");
+        assert_eq!(fs::read_to_string(&out).unwrap(), "{\"ok\":true}");
+        assert!(!fs::symlink_metadata(&out).unwrap().file_type().is_symlink());
+        assert_eq!(
+            fs::metadata(&out).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert!(write_report_atomic(&reports_dir, "../escape", "x").is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn prune_old_triage_archives_keeps_newest_and_ignores_other_files() {
+        let base =
+            std::env::temp_dir().join(format!("omen-triage-prune-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let keep_other = base.join("wmi-diagnostics-report.json");
+        fs::write(&keep_other, "{}").unwrap();
+        let keep_dir = base.join("omen-space-triage-999-1-1.tar.gz");
+        fs::create_dir_all(&keep_dir).unwrap();
+
+        for i in 1..=7u64 {
+            let p = base.join(format!("omen-space-triage-{}-1-{i}.tar.gz", 1000 + i));
+            fs::write(&p, format!("archive-{i}")).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        prune_old_triage_archives(&base, MAX_TRIAGE_ARCHIVES);
+
+        assert!(keep_other.exists());
+        assert!(keep_dir.is_dir());
+        for i in 1..=2u64 {
+            let p = base.join(format!("omen-space-triage-{}-1-{i}.tar.gz", 1000 + i));
+            assert!(!p.exists(), "expected {} to be pruned", p.display());
+        }
+        for i in 3..=7u64 {
+            let p = base.join(format!("omen-space-triage-{}-1-{i}.tar.gz", 1000 + i));
+            assert!(p.exists(), "expected {} to be kept", p.display());
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

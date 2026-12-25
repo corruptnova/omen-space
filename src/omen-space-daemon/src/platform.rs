@@ -1203,8 +1203,21 @@ impl PlatformService {
         .unwrap_or_default()
     }
 
-    /// GenerateTriageBundle — Generates a complete triage log bundle archive (.tar.gz) & GitHub issue template.
-    async fn generate_triage_bundle(&self) -> String {
+    /// GenerateTriageBundle - Generates a complete triage log bundle archive (.tar.gz) & GitHub issue template.
+    async fn generate_triage_bundle(
+        &self,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<String> {
+        crate::authz::require(
+            conn,
+            &hdr,
+            crate::authz::Level::Everyday,
+            "generate triage bundle",
+            "GenerateTriageBundle",
+            "",
+        )
+        .await?;
         let archive_path = tokio::task::spawn_blocking(|| {
             crate::acpi_diagnostics::AcpiDiagnosticRunner::generate_triage_bundle()
         })
@@ -1216,7 +1229,7 @@ impl PlatformService {
             0,
         )
         .await;
-        archive_path
+        Ok(archive_path)
     }
 
     /// CheckBiosUpdate — Queries HP catalog for BIOS updates for the motherboard.
@@ -1573,7 +1586,11 @@ impl PlatformService {
         let summary = report.status_summary.clone();
 
         let report_json = serde_json::to_string_pretty(&report).unwrap_or_default();
-        let _ = tokio::fs::write("/tmp/wmi-diagnostics-report.json", &report_json).await;
+        let _ = crate::acpi_diagnostics::write_report_atomic(
+            Path::new(crate::acpi_diagnostics::REPORTS_DIR),
+            "wmi-diagnostics-report.json",
+            &report_json,
+        );
 
         crate::notifier::DesktopNotifier::send_notification(
             "OMENSpace WMI Diagnostics Complete",
