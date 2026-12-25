@@ -47,7 +47,9 @@ pub fn show_fan_curve_editor(
     parent: &impl IsA<gtk::Window>,
     preset_name: &str,
     points: Vec<(f64, f64)>,
-    on_save: impl Fn(Vec<(f64, f64)>) + 'static,
+    linked_fans: bool,
+    has_gpu_curve: bool,
+    on_save: impl Fn(Vec<(f64, f64)>, bool) + 'static,
     on_delete: impl Fn() + 'static,
 ) {
     let dialog = gtk::Window::builder()
@@ -82,8 +84,33 @@ pub fn show_fan_curve_editor(
             .label(i18n::t("custom_curve_hint"))
             .css_classes(["os-section-desc"])
             .halign(gtk::Align::Start)
+            .xalign(0.0)
+            .wrap(true)
             .build(),
     );
+
+    let link_chk = gtk::CheckButton::builder()
+        .label(i18n::t("link_fans"))
+        .active(linked_fans)
+        .tooltip_text(i18n::t("link_fans_tooltip"))
+        .halign(gtk::Align::Start)
+        .build();
+    vbox.append(&link_chk);
+
+    let gpu_note = gtk::Label::builder()
+        .label(i18n::t("preset_cpu_only_note"))
+        .css_classes(["os-section-desc"])
+        .halign(gtk::Align::Start)
+        .xalign(0.0)
+        .wrap(true)
+        .visible(has_gpu_curve && !linked_fans)
+        .build();
+    vbox.append(&gpu_note);
+
+    let gpu_note_toggle = gpu_note.clone();
+    link_chk.connect_toggled(move |chk| {
+        gpu_note_toggle.set_visible(has_gpu_curve && !chk.is_active());
+    });
 
     let pts = Rc::new(RefCell::new(points));
 
@@ -336,9 +363,10 @@ pub fn show_fan_curve_editor(
         .css_classes(["suggested-action"])
         .build();
     let pts_save = pts.clone();
+    let link_save = link_chk.clone();
     let d2 = dialog.clone();
     save_btn.connect_clicked(move |_| {
-        on_save(pts_save.borrow().clone());
+        on_save(pts_save.borrow().clone(), link_save.is_active());
         d2.destroy();
     });
 

@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Link fans (single curve) option (`omen-gui`, `#544`):** Added a "Link fans (single curve)" checkbox to the custom fan curve editor and preset editor dialog backed by the daemon's existing empty `custom_curve_gpu` mode. When no GPU curve has been saved yet, the custom fan curve panel now opens linked with the CPU/GPU selector hidden to match daemon behavior. Presets with their own GPU curve keep `gpu_points` when linked (ignored until unlinked) and display a note in the preset dialog clarifying that only the CPU curve is being edited.
+
 ---
 
 ## [2.9.0] - 2026-12-20

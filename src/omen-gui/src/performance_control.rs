@@ -569,11 +569,26 @@ pub fn build_page() -> gtk::Box {
             .label(i18n::t("custom_curve_hint"))
             .css_classes(["os-section-desc"])
             .halign(gtk::Align::Start)
+            .xalign(0.0)
+            .wrap(true)
             .build(),
     );
     hdr.append(&hdr_text);
 
-    // CPU / GPU pill selector
+    // Link-fans checkbox and CPU / GPU pill selector
+    let controls = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(10)
+        .valign(gtk::Align::Center)
+        .build();
+    let link_fans: Rc<std::cell::Cell<bool>> = Rc::new(std::cell::Cell::new(false));
+    let link_fans_chk = gtk::CheckButton::builder()
+        .label(i18n::t("link_fans"))
+        .tooltip_text(i18n::t("link_fans_tooltip"))
+        .valign(gtk::Align::Center)
+        .build();
+    controls.append(&link_fans_chk);
+
     let pill = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .css_classes(["curve-pill"])
@@ -591,7 +606,8 @@ pub fn build_page() -> gtk::Box {
         .build();
     pill.append(&cpu_pill_btn);
     pill.append(&gpu_pill_btn);
-    hdr.append(&pill);
+    controls.append(&pill);
+    hdr.append(&controls);
     curve_card.append(&hdr);
 
     let show_gpu: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
@@ -603,47 +619,39 @@ pub fn build_page() -> gtk::Box {
         .vexpand(false)
         .build();
 
+    let preset_cells: PresetCells = Rc::new(RefCell::new(std::collections::HashMap::new()));
+    let curve_ui = CurveUiHandles {
+        cpu_pts: cpu_pts.clone(),
+        gpu_pts: gpu_pts.clone(),
+        da: da.clone(),
+        link_fans: link_fans.clone(),
+        link_fans_chk: link_fans_chk.clone(),
+        pill: pill.clone(),
+        show_gpu: show_gpu.clone(),
+        cpu_pill_btn: cpu_pill_btn.clone(),
+        preset_cells,
+    };
+
     // Load custom presets into fan_box
     let presets = crate::fan_presets::load_presets();
     for preset in presets {
-        add_preset_to_box(
-            preset,
-            &auto_btn,
-            &fan_box,
-            &page,
-            &cpu_pts,
-            &gpu_pts,
-            &da,
-            &preset_btns,
-        );
+        add_preset_to_box(preset, &auto_btn, &fan_box, &page, &curve_ui, &preset_btns);
     }
 
     // Hydrate saved curves from daemon
     {
-        let cpu_pts_init = cpu_pts.clone();
-        let gpu_pts_init = gpu_pts.clone();
-        let da_init = da.clone();
+        let ui_init = curve_ui.clone();
         glib::spawn_future_local(async move {
             if let Ok(fan_json) = daemon_client::get_fan_info_async().await {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&fan_json) {
-                    let mut cpu_loaded: Option<Vec<(f64, f64)>> = None;
-                    if let Some(curve_str) = val.get("custom_curve").and_then(|v| v.as_str()) {
-                        if let Ok(pts) = serde_json::from_str::<Vec<(f64, f64)>>(curve_str) {
-                            if !pts.is_empty() {
-                                *cpu_pts_init.borrow_mut() = pts.clone();
-                                cpu_loaded = Some(pts);
-                            }
-                        }
+                    let hydrated = parse_hydrated_fan_curves(&val);
+                    if let Some(pts) = hydrated.cpu.clone() {
+                        *ui_init.cpu_pts.borrow_mut() = pts;
                     }
-                    let gpu_loaded = val
-                        .get("custom_curve_gpu")
-                        .and_then(|v| v.as_str())
-                        .and_then(|s| serde_json::from_str::<Vec<(f64, f64)>>(s).ok())
-                        .filter(|pts| !pts.is_empty());
-                    if let Some(pts) = gpu_loaded.or(cpu_loaded) {
-                        *gpu_pts_init.borrow_mut() = pts;
+                    if let Some(pts) = hydrated.gpu.or(hydrated.cpu) {
+                        *ui_init.gpu_pts.borrow_mut() = pts;
                     }
-                    da_init.queue_draw();
+                    ui_init.apply_linked_state(hydrated.linked);
                 }
             }
         });
@@ -934,6 +942,23 @@ pub fn build_page() -> gtk::Box {
     });
     da.add_controller(remove_click);
 
+    // Link fans checkbox toggle
+    let link_fans_c = link_fans.clone();
+    let pill_link = pill.clone();
+    let show_link = show_gpu.clone();
+    let cpu_pill_link = cpu_pill_btn.clone();
+    let da_link = da.clone();
+    link_fans_chk.connect_toggled(move |chk| {
+        let active = chk.is_active();
+        link_fans_c.set(active);
+        pill_link.set_visible(!active);
+        if active {
+            *show_link.borrow_mut() = false;
+            cpu_pill_link.set_active(true);
+        }
+        da_link.queue_draw();
+    });
+
     // CPU / GPU pill toggle
     let show_cpu_pill = show_gpu.clone();
     let da_cpu_pill = da.clone();
@@ -1016,21 +1041,19 @@ pub fn build_page() -> gtk::Box {
     let rev2 = curve_revealer.clone();
     let cpu_pts_c = cpu_pts.clone();
     let gpu_pts_c = gpu_pts.clone();
+    let link_apply = link_fans.clone();
     apply_btn.connect_clicked(move |_| {
         let pts = cpu_pts_c.borrow().clone();
         if let Ok(json) = serde_json::to_string(&pts) {
             daemon_client::save_custom_curve_sync(json);
         }
-        let g_pts = gpu_pts_c.borrow().clone();
-        if let Ok(json) = serde_json::to_string(&g_pts) {
+        if let Some(json) = custom_gpu_curve_payload(link_apply.get(), &gpu_pts_c.borrow()) {
             daemon_client::save_custom_gpu_curve_sync(json);
         }
         rev2.set_reveal_child(false);
     });
 
-    let cpu_pts_save = cpu_pts.clone();
-    let gpu_pts_save = gpu_pts.clone();
-    let da_save = da.clone();
+    let ui_save = curve_ui.clone();
     let p_btns_save = preset_btns.clone();
     let fan_box_clone = fan_box.clone();
     let auto_btn_clone = auto_btn.clone();
@@ -1041,10 +1064,14 @@ pub fn build_page() -> gtk::Box {
         if name.trim().is_empty() {
             return;
         }
-        let pts = cpu_pts_save.borrow().clone();
+        let linked = ui_save.link_fans.get();
+        let pts = ui_save.cpu_pts.borrow().clone();
+        let gpu_points = (!linked).then(|| ui_save.gpu_pts.borrow().clone());
         let preset = crate::fan_presets::FanPreset {
             name: name.clone(),
             points: pts,
+            linked_fans: linked,
+            gpu_points,
         };
         let mut loaded = crate::fan_presets::load_presets();
 
@@ -1057,15 +1084,17 @@ pub fn build_page() -> gtk::Box {
         }
         crate::fan_presets::save_presets(&loaded);
 
-        if !exists {
+        if exists {
+            if let Some(cell) = ui_save.preset_cells.borrow().get(&name) {
+                *cell.borrow_mut() = preset;
+            }
+        } else {
             add_preset_to_box(
                 preset,
                 &auto_btn_clone,
                 &fan_box_clone,
                 &page_save,
-                &cpu_pts_save,
-                &gpu_pts_save,
-                &da_save,
+                &ui_save,
                 &p_btns_save,
             );
         }
@@ -1074,12 +1103,14 @@ pub fn build_page() -> gtk::Box {
 
     let fan_box_del = fan_box.clone();
     let entry_del = preset_name_entry.clone();
+    let preset_cells_del = curve_ui.preset_cells.clone();
     delete_btn.connect_clicked(move |_| {
         let name = entry_del.text().to_string();
         if name.trim().is_empty() {
             return;
         }
         crate::fan_presets::delete_preset(&name);
+        preset_cells_del.borrow_mut().remove(&name);
 
         let mut child = fan_box_del.first_child();
         while let Some(c) = child {
@@ -1236,21 +1267,79 @@ fn build_fan_card(icon_path: &str, title: &str, subtitle: &str) -> (gtk::ToggleB
     (btn, wrap)
 }
 
-#[allow(clippy::too_many_arguments)]
+type PresetCells =
+    Rc<RefCell<std::collections::HashMap<String, Rc<RefCell<crate::fan_presets::FanPreset>>>>>;
+
+#[derive(Clone)]
+struct CurveUiHandles {
+    cpu_pts: Rc<RefCell<Vec<(f64, f64)>>>,
+    gpu_pts: Rc<RefCell<Vec<(f64, f64)>>>,
+    da: gtk::DrawingArea,
+    link_fans: Rc<std::cell::Cell<bool>>,
+    link_fans_chk: gtk::CheckButton,
+    pill: gtk::Box,
+    show_gpu: Rc<RefCell<bool>>,
+    cpu_pill_btn: gtk::ToggleButton,
+    preset_cells: PresetCells,
+}
+
+impl CurveUiHandles {
+    fn apply_linked_state(&self, linked: bool) {
+        self.link_fans.set(linked);
+        self.link_fans_chk.set_active(linked);
+        self.pill.set_visible(!linked);
+        if linked {
+            *self.show_gpu.borrow_mut() = false;
+            self.cpu_pill_btn.set_active(true);
+        }
+        self.da.queue_draw();
+    }
+}
+
+struct HydratedFanCurves {
+    cpu: Option<Vec<(f64, f64)>>,
+    gpu: Option<Vec<(f64, f64)>>,
+    linked: bool,
+}
+
+fn parse_hydrated_fan_curves(val: &serde_json::Value) -> HydratedFanCurves {
+    let cpu = val
+        .get("custom_curve")
+        .and_then(|v| v.as_str())
+        .and_then(|s| serde_json::from_str::<Vec<(f64, f64)>>(s).ok())
+        .filter(|pts| !pts.is_empty());
+    let gpu = val
+        .get("custom_curve_gpu")
+        .and_then(|v| v.as_str())
+        .and_then(|s| serde_json::from_str::<Vec<(f64, f64)>>(s).ok())
+        .filter(|pts| !pts.is_empty());
+    let linked = gpu.is_none();
+    HydratedFanCurves { cpu, gpu, linked }
+}
+
+fn custom_gpu_curve_payload(linked_fans: bool, gpu_pts: &[(f64, f64)]) -> Option<String> {
+    if linked_fans {
+        return Some(String::new());
+    }
+    serde_json::to_string(gpu_pts).ok()
+}
+
 fn add_preset_to_box(
     preset: crate::fan_presets::FanPreset,
     auto_btn: &gtk::ToggleButton,
     fan_box: &gtk::FlowBox,
     page: &gtk::Box,
-    cpu_pts: &Rc<RefCell<Vec<(f64, f64)>>>,
-    gpu_pts: &Rc<RefCell<Vec<(f64, f64)>>>,
-    da: &gtk::DrawingArea,
+    ui: &CurveUiHandles,
     preset_btns: &Rc<RefCell<Vec<gtk::ToggleButton>>>,
 ) {
-    let pts_cell = Rc::new(RefCell::new(preset.points.clone()));
-    let preset_icon = if preset.name.eq_ignore_ascii_case("quiet")
-        || preset.name.eq_ignore_ascii_case("sessiz")
-        || preset.name.eq_ignore_ascii_case("silencioso")
+    let preset_name = preset.name.clone();
+    let preset_cell = Rc::new(RefCell::new(preset));
+    ui.preset_cells
+        .borrow_mut()
+        .insert(preset_name.clone(), preset_cell.clone());
+    let preset_icon = if preset_name.eq_ignore_ascii_case("quiet")
+        || preset_name.eq_ignore_ascii_case("sessiz")
+        || preset_name.eq_ignore_ascii_case("silencioso")
     {
         "fan_quiet.svg"
     } else {
@@ -1258,33 +1347,34 @@ fn add_preset_to_box(
     };
     let (p_btn, p_wrap) = build_fan_card(
         &crate::asset_resolver::get_asset_path(preset_icon),
-        &preset.name,
+        &preset_name,
         i18n::t("preset_sub"),
     );
-    p_wrap.set_widget_name(&preset.name);
+    p_wrap.set_widget_name(&preset_name);
     p_btn.set_group(Some(auto_btn));
     preset_btns.borrow_mut().push(p_btn.clone());
 
-    let pts_toggled = pts_cell.clone();
-    let cpu_pts_toggled = cpu_pts.clone();
-    let gpu_pts_toggled = gpu_pts.clone();
-    let da_toggled = da.clone();
+    let preset_toggled = preset_cell.clone();
+    let ui_toggled = ui.clone();
     p_btn.connect_toggled(move |btn| {
         if btn.is_active() {
-            let pts = pts_toggled.borrow().clone();
-            *cpu_pts_toggled.borrow_mut() = pts.clone();
-            *gpu_pts_toggled.borrow_mut() = pts.clone();
-            da_toggled.queue_draw();
-            if let Ok(json) = serde_json::to_string(&pts) {
-                daemon_client::save_custom_curve_sync(json.clone());
-                daemon_client::save_custom_gpu_curve_sync(json);
+            let p = preset_toggled.borrow().clone();
+            *ui_toggled.cpu_pts.borrow_mut() = p.points.clone();
+            *ui_toggled.gpu_pts.borrow_mut() =
+                p.gpu_points.clone().unwrap_or_else(|| p.points.clone());
+            ui_toggled.apply_linked_state(p.linked_fans);
+            if let Ok(json) = serde_json::to_string(&p.points) {
+                daemon_client::save_custom_curve_sync(json);
+            }
+            if let Some(gpu_json) = p.gpu_curve_payload() {
+                daemon_client::save_custom_gpu_curve_sync(gpu_json);
             }
             daemon_client::set_fan_mode_sync("custom".to_string());
         }
     });
 
     let overlay = gtk::Overlay::new();
-    overlay.set_widget_name(&preset.name);
+    overlay.set_widget_name(&preset_name);
     overlay.set_child(Some(&p_wrap));
 
     let actions_box = gtk::Box::builder()
@@ -1322,11 +1412,9 @@ fn add_preset_to_box(
     overlay.add_controller(hover);
 
     let win = page.clone();
-    let p_name = preset.name.clone();
-    let pts_edit = pts_cell.clone();
-    let cpu_pts_edit = cpu_pts.clone();
-    let gpu_pts_edit = gpu_pts.clone();
-    let da_edit = da.clone();
+    let p_name = preset_name.clone();
+    let preset_edit = preset_cell.clone();
+    let ui_edit = ui.clone();
     let p_btn_edit = p_btn.clone();
     let fan_box_c = fan_box.clone();
     let overlay_c = overlay.clone();
@@ -1336,31 +1424,44 @@ fn add_preset_to_box(
         let p_n2 = p_n.clone();
         let f_box = fan_box_c.clone();
         let o_lay = overlay_c.clone();
-        let pts_save = pts_edit.clone();
-        let cpu_pts_save2 = cpu_pts_edit.clone();
-        let gpu_pts_save2 = gpu_pts_edit.clone();
-        let da_save2 = da_edit.clone();
+        let preset_save = preset_edit.clone();
+        let ui_save2 = ui_edit.clone();
+        let preset_cells_del_ed = ui_edit.preset_cells.clone();
         let p_btn_save2 = p_btn_edit.clone();
-        let current_pts = pts_edit.borrow().clone();
+        let current = preset_edit.borrow().clone();
         if let Some(w) = win.root().and_downcast::<gtk::ApplicationWindow>() {
+            let has_gpu_curve = current.gpu_points.is_some();
             crate::fan_curve_editor::show_fan_curve_editor(
                 &w,
                 &p_n,
-                current_pts,
-                move |new_pts| {
-                    *pts_save.borrow_mut() = new_pts.clone();
+                current.points,
+                current.linked_fans,
+                has_gpu_curve,
+                move |new_pts, new_linked| {
+                    let updated = {
+                        let mut stored = preset_save.borrow_mut();
+                        stored.points = new_pts.clone();
+                        stored.linked_fans = new_linked;
+                        stored.clone()
+                    };
                     let mut p = crate::fan_presets::load_presets();
                     if let Some(x) = p.iter_mut().find(|x| x.name == p_n1) {
-                        x.points = new_pts.clone();
+                        x.points = updated.points.clone();
+                        x.linked_fans = updated.linked_fans;
                         crate::fan_presets::save_presets(&p);
                     }
                     if p_btn_save2.is_active() {
-                        *cpu_pts_save2.borrow_mut() = new_pts.clone();
-                        *gpu_pts_save2.borrow_mut() = new_pts.clone();
-                        da_save2.queue_draw();
-                        if let Ok(json) = serde_json::to_string(&new_pts) {
-                            daemon_client::save_custom_curve_sync(json.clone());
-                            daemon_client::save_custom_gpu_curve_sync(json);
+                        *ui_save2.cpu_pts.borrow_mut() = updated.points.clone();
+                        *ui_save2.gpu_pts.borrow_mut() = updated
+                            .gpu_points
+                            .clone()
+                            .unwrap_or_else(|| updated.points.clone());
+                        ui_save2.apply_linked_state(updated.linked_fans);
+                        if let Ok(json) = serde_json::to_string(&updated.points) {
+                            daemon_client::save_custom_curve_sync(json);
+                        }
+                        if let Some(gpu_json) = updated.gpu_curve_payload() {
+                            daemon_client::save_custom_gpu_curve_sync(gpu_json);
                         }
                     }
                 },
@@ -1368,21 +1469,65 @@ fn add_preset_to_box(
                     let p = crate::fan_presets::load_presets();
                     let p: Vec<_> = p.into_iter().filter(|x| x.name != p_n2).collect();
                     crate::fan_presets::save_presets(&p);
+                    preset_cells_del_ed.borrow_mut().remove(&p_n2);
                     f_box.remove(&o_lay);
                 },
             );
         }
     });
 
-    let p_name2 = preset.name.clone();
+    let p_name2 = preset_name;
     let fan_box_c2 = fan_box.clone();
     let overlay_c2 = overlay.clone();
+    let preset_cells_c2 = ui.preset_cells.clone();
     del_btn.connect_clicked(move |_| {
         let p = crate::fan_presets::load_presets();
         let p: Vec<_> = p.into_iter().filter(|x| x.name != p_name2).collect();
         crate::fan_presets::save_presets(&p);
+        preset_cells_c2.borrow_mut().remove(&p_name2);
         fan_box_c2.remove(&overlay_c2);
     });
 
     fan_box.append(&overlay);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hydrated_curves_detect_linked_when_gpu_curve_is_empty_or_missing() {
+        let linked_empty = serde_json::json!({
+            "custom_curve": "[[40.0,10.0],[100.0,100.0]]",
+            "custom_curve_gpu": ""
+        });
+        let h = parse_hydrated_fan_curves(&linked_empty);
+        assert_eq!(h.cpu, Some(vec![(40.0, 10.0), (100.0, 100.0)]));
+        assert_eq!(h.gpu, None);
+        assert!(h.linked);
+
+        let linked_missing = serde_json::json!({
+            "custom_curve": "[[40.0,10.0],[100.0,100.0]]"
+        });
+        assert!(parse_hydrated_fan_curves(&linked_missing).linked);
+
+        let split = serde_json::json!({
+            "custom_curve": "[[40.0,10.0],[100.0,100.0]]",
+            "custom_curve_gpu": "[[45.0,20.0],[95.0,90.0]]"
+        });
+        let h = parse_hydrated_fan_curves(&split);
+        assert_eq!(h.cpu, Some(vec![(40.0, 10.0), (100.0, 100.0)]));
+        assert_eq!(h.gpu, Some(vec![(45.0, 20.0), (95.0, 90.0)]));
+        assert!(!h.linked);
+    }
+
+    #[test]
+    fn custom_gpu_curve_payload_clears_when_linked() {
+        let pts = vec![(45.0, 20.0), (95.0, 90.0)];
+        assert_eq!(custom_gpu_curve_payload(true, &pts), Some(String::new()));
+        assert_eq!(
+            custom_gpu_curve_payload(false, &pts),
+            Some("[[45.0,20.0],[95.0,90.0]]".to_string())
+        );
+    }
 }
