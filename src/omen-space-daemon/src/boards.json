@@ -4104,7 +4104,7 @@
             "supports_tcc_offset": false,
             "supports_power_limits": false,
             "supports_battery_care": false,
-            "notes": "Issue #560 (BIOS F.06, CachyOS): hp hwmon exposed two fan RPM readings and pwm1. Both MUX attributes were readable. The RGB driver registered four keyboard and four lightbar zones. Thermal profile setup failed and GPU boost attributes were absent. Physical switching, lighting changes and manual fan response await confirmation."
+            "notes": "Issue #560 (BIOS F.06, CachyOS): The owner changed the GPU MUX in OMEN Space and confirmed the setting in BIOS. The driver registered four keyboard and four lightbar zones. On the Microdia USB keyboard (0c45:7d1b), WMI RGB writes changed sysfs values but the keys retained their color and brightness. Fn+F9 controls brightness. Lightbar response remains unconfirmed. HP hwmon reported two fan speeds and exposed pwm1. Manual fan response remains unconfirmed. Thermal profile setup failed (-22) and GPU boost attributes were absent."
         },
         {
             "product_id": "8259",
