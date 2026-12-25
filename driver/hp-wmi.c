@@ -4913,6 +4913,10 @@ static const struct dmi_system_id broken_omen_hpc_guid_boards[] __initconst = {
 		/* 8F21: HyperX OMEN Gaming Laptop 16-ap1xxx (#430) */
 		.matches = { DMI_MATCH(DMI_BOARD_NAME, "8F21") },
 	},
+	{
+		/* 8F1D: BIOS F.06 aborts the HPC query in WMBX/WMBA (#560). */
+		.matches = { DMI_MATCH(DMI_BOARD_NAME, "8F1D") },
+	},
 	{ /* 88F7: OMEN by HP Laptop 17-ck0xxx (#416, #418) */
 		.matches = { DMI_MATCH(DMI_BOARD_NAME, "88F7") },
 	},
