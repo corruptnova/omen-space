@@ -43,6 +43,45 @@ fn format_point(p: (f64, f64)) -> String {
     format!("{:.0} °C → {:.0}%", p.0, p.1)
 }
 
+#[derive(Clone, Copy, Debug)]
+struct CurvePlot {
+    left: f64,
+    top: f64,
+    width: f64,
+    height: f64,
+}
+
+impl CurvePlot {
+    /// Asymmetric padding leaves room on the left for both rotated "FAN %" and
+    /// right-aligned percentage ticks without overlapping.
+    fn new(w: i32, h: i32) -> Self {
+        let left = 54.0;
+        let right = 20.0;
+        let top = 20.0;
+        let bottom = 42.0;
+        Self {
+            left,
+            top,
+            width: (w as f64 - left - right).max(1.0),
+            height: (h as f64 - top - bottom).max(1.0),
+        }
+    }
+
+    fn to_canvas(self, temp: f64, speed: f64) -> (f64, f64) {
+        (
+            self.left + (temp - 40.0) / 60.0 * self.width,
+            self.top + (1.0 - speed / 100.0) * self.height,
+        )
+    }
+
+    fn to_data(self, x: f64, y: f64) -> (f64, f64) {
+        (
+            40.0 + (x - self.left) / self.width * 60.0,
+            100.0 - (y - self.top) / self.height * 100.0,
+        )
+    }
+}
+
 pub fn show_fan_curve_editor(
     parent: &impl IsA<gtk::Window>,
     preset_name: &str,
@@ -132,17 +171,7 @@ pub fn show_fan_curve_editor(
     da.set_draw_func(move |_, cr, w, h| {
         let pts = d_pts.borrow();
         let (r, g, b) = (1.0, 0.25, 0.4);
-
-        let pad = 36.0_f64;
-        let aw = w as f64 - 2.0 * pad;
-        let ah = h as f64 - 2.0 * pad;
-
-        let to_canvas = |temp: f64, speed: f64| -> (f64, f64) {
-            (
-                pad + (temp - 40.0) / 60.0 * aw,
-                pad + (1.0 - speed / 100.0) * ah,
-            )
-        };
+        let plot = CurvePlot::new(w, h);
 
         cr.set_operator(gtk::cairo::Operator::Clear);
         cr.paint().expect("Invalid cairo surface");
@@ -151,19 +180,19 @@ pub fn show_fan_curve_editor(
         cr.set_line_width(0.5);
         cr.set_source_rgba(0.5, 0.5, 0.5, 0.15);
         for i in 1..=4 {
-            let x = pad + aw * i as f64 / 4.0;
-            cr.move_to(x, pad);
-            cr.line_to(x, pad + ah);
+            let x = plot.left + plot.width * i as f64 / 4.0;
+            cr.move_to(x, plot.top);
+            cr.line_to(x, plot.top + plot.height);
             let _ = cr.stroke();
-            let y = pad + ah * i as f64 / 4.0;
-            cr.move_to(pad, y);
-            cr.line_to(pad + aw, y);
+            let y = plot.top + plot.height * i as f64 / 4.0;
+            cr.move_to(plot.left, y);
+            cr.line_to(plot.left + plot.width, y);
             let _ = cr.stroke();
         }
 
         cr.set_source_rgba(0.5, 0.5, 0.5, 0.3);
         cr.set_line_width(1.0);
-        cr.rectangle(pad, pad, aw, ah);
+        cr.rectangle(plot.left, plot.top, plot.width, plot.height);
         let _ = cr.stroke();
 
         cr.select_font_face(
@@ -174,41 +203,51 @@ pub fn show_fan_curve_editor(
         cr.set_font_size(9.0);
         cr.set_source_rgba(0.5, 0.5, 0.5, 1.0);
         for (i, temp) in [40, 55, 70, 85, 100].iter().enumerate() {
-            let x = pad + aw * i as f64 / 4.0;
-            cr.move_to(x - 8.0, pad + ah + 14.0);
-            let _ = cr.show_text(&format!("{}°C", temp));
+            let label = format!("{}°C", temp);
+            let tw = cr.text_extents(&label).map(|e| e.width()).unwrap_or(20.0);
+            let x = plot.left + plot.width * i as f64 / 4.0;
+            cr.move_to(x - tw / 2.0, plot.top + plot.height + 15.0);
+            let _ = cr.show_text(&label);
         }
-        for (i, pct) in ["100%", " 75%", " 50%", " 25%", "  0%"].iter().enumerate() {
-            let y = pad + ah * i as f64 / 4.0;
-            cr.move_to(2.0, y + 4.0);
+        for (i, pct) in ["100%", "75%", "50%", "25%", "0%"].iter().enumerate() {
+            let tw = cr.text_extents(pct).map(|e| e.width()).unwrap_or(20.0);
+            let y = plot.top + plot.height * i as f64 / 4.0;
+            cr.move_to((plot.left - 6.0 - tw).max(16.0), y + 3.5);
             let _ = cr.show_text(pct);
         }
 
         cr.set_font_size(8.5);
+        let y_title = "FAN %";
+        let y_tw = cr.text_extents(y_title).map(|e| e.width()).unwrap_or(28.0);
         cr.save().unwrap();
-        cr.translate(10.0, pad + ah / 2.0);
+        cr.translate(10.0, plot.top + plot.height / 2.0);
         cr.rotate(-std::f64::consts::FRAC_PI_2);
-        cr.move_to(-22.0, 0.0);
-        let _ = cr.show_text("FAN %");
+        cr.move_to(-y_tw / 2.0, 0.0);
+        let _ = cr.show_text(y_title);
         cr.restore().unwrap();
 
-        cr.move_to(pad + aw / 2.0 - 22.0, pad + ah + 26.0);
-        let _ = cr.show_text("TEMP °C");
+        let x_title = "TEMP °C";
+        let x_tw = cr.text_extents(x_title).map(|e| e.width()).unwrap_or(36.0);
+        cr.move_to(
+            plot.left + (plot.width - x_tw) / 2.0,
+            plot.top + plot.height + 32.0,
+        );
+        let _ = cr.show_text(x_title);
 
         if pts.is_empty() {
             return;
         }
 
-        let (x0, y0) = to_canvas(pts[0].0, pts[0].1);
-        cr.move_to(x0, pad + ah);
+        let (x0, y0) = plot.to_canvas(pts[0].0, pts[0].1);
+        cr.move_to(x0, plot.top + plot.height);
         cr.line_to(x0, y0);
         for p in pts.iter().skip(1) {
-            let (x, y) = to_canvas(p.0, p.1);
+            let (x, y) = plot.to_canvas(p.0, p.1);
             cr.line_to(x, y);
         }
         if let Some(last) = pts.last() {
-            let (xl, _) = to_canvas(last.0, last.1);
-            cr.line_to(xl, pad + ah);
+            let (xl, _) = plot.to_canvas(last.0, last.1);
+            cr.line_to(xl, plot.top + plot.height);
         }
         cr.close_path();
         cr.set_source_rgba(r, g, b, 0.10);
@@ -216,17 +255,17 @@ pub fn show_fan_curve_editor(
 
         cr.set_source_rgba(r, g, b, 1.0);
         cr.set_line_width(2.5);
-        let (x0, y0) = to_canvas(pts[0].0, pts[0].1);
+        let (x0, y0) = plot.to_canvas(pts[0].0, pts[0].1);
         cr.move_to(x0, y0);
         for p in pts.iter().skip(1) {
-            let (x, y) = to_canvas(p.0, p.1);
+            let (x, y) = plot.to_canvas(p.0, p.1);
             cr.line_to(x, y);
         }
         let _ = cr.stroke();
 
         cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
         for p in pts.iter() {
-            let (x, y) = to_canvas(p.0, p.1);
+            let (x, y) = plot.to_canvas(p.0, p.1);
             cr.arc(x, y, 4.0, 0.0, 2.0 * std::f64::consts::PI);
             let _ = cr.fill();
         }
@@ -241,17 +280,14 @@ pub fn show_fan_curve_editor(
     let value_label_m = value_label.clone();
 
     motion.connect_motion(move |_, x, y| {
-        let pad = 36.0_f64;
-        let aw = da_m.width() as f64 - 2.0 * pad;
-        let ah = da_m.height() as f64 - 2.0 * pad;
+        let plot = CurvePlot::new(da_m.width(), da_m.height());
 
         // Hit-test in pixels so points stay easy to grab and empty space next
         // to the line stays free for double-click-to-add.
         let mut closest = None;
         let mut min_dist = 12.0 * 12.0;
         for (i, p) in pts_m.borrow().iter().enumerate() {
-            let px = pad + (p.0 - 40.0) / 60.0 * aw;
-            let py = pad + (1.0 - p.1 / 100.0) * ah;
+            let (px, py) = plot.to_canvas(p.0, p.1);
             let dist = (px - x).powi(2) + (py - y).powi(2);
             if dist <= min_dist {
                 min_dist = dist;
@@ -275,11 +311,8 @@ pub fn show_fan_curve_editor(
         if n_press != 2 || h_a.borrow().is_some() {
             return;
         }
-        let pad = 36.0_f64;
-        let aw = da_a.width() as f64 - 2.0 * pad;
-        let ah = da_a.height() as f64 - 2.0 * pad;
-        let temp = 40.0 + (x - pad) / aw * 60.0;
-        let speed = 100.0 - (y - pad) / ah * 100.0;
+        let plot = CurvePlot::new(da_a.width(), da_a.height());
+        let (temp, speed) = plot.to_data(x, y);
         let mut p = pts_a.borrow_mut();
         if let Some(i) = insert_curve_point(&mut p, temp, speed) {
             *h_a.borrow_mut() = Some(i);
@@ -324,12 +357,10 @@ pub fn show_fan_curve_editor(
             if let Some((start_x, start_y)) = gesture.start_point() {
                 let x = start_x + offset_x;
                 let y = start_y + offset_y;
-                let pad = 36.0_f64;
-                let aw = da_d.width() as f64 - 2.0 * pad;
-                let ah = da_d.height() as f64 - 2.0 * pad;
-
-                let mut temp = (40.0 + (x - pad) / aw * 60.0).clamp(40.0, 100.0);
-                let speed = (100.0 - (y - pad) / ah * 100.0).clamp(0.0, 100.0);
+                let plot = CurvePlot::new(da_d.width(), da_d.height());
+                let (raw_temp, raw_speed) = plot.to_data(x, y);
+                let mut temp = raw_temp.clamp(40.0, 100.0);
+                let speed = raw_speed.clamp(0.0, 100.0);
 
                 let mut p = pts_d.borrow_mut();
                 // Check the rounded coordinate so a drag cannot create duplicate temperatures.
@@ -417,5 +448,17 @@ mod tests {
         assert_eq!(pts, vec![(40.0, 0.0), (90.0, 100.0)]);
         assert!(!remove_curve_point(&mut pts, 0));
         assert!(!remove_curve_point(&mut pts, 5));
+    }
+
+    #[test]
+    fn curve_plot_round_trips_coordinates() {
+        let plot = CurvePlot::new(320, 320);
+        assert!(plot.left >= 50.0);
+        for (temp, speed) in [(40.0, 0.0), (70.0, 50.0), (100.0, 100.0)] {
+            let (x, y) = plot.to_canvas(temp, speed);
+            let (t2, s2) = plot.to_data(x, y);
+            assert!((t2 - temp).abs() < 1e-9);
+            assert!((s2 - speed).abs() < 1e-9);
+        }
     }
 }
