@@ -475,10 +475,10 @@ pub fn detect_per_key_rgb(board_id: &str, runtime_available: bool) -> bool {
 
 pub fn restored_selection_mode(current: SelectionMode, kb_mode: KeyboardMode) -> SelectionMode {
     if current == SelectionMode::Off {
-        if kb_mode == KeyboardMode::PerKey {
-            SelectionMode::Key
-        } else {
-            SelectionMode::Zone
+        match kb_mode {
+            KeyboardMode::PerKey => SelectionMode::Key,
+            KeyboardMode::Victus1Zone => SelectionMode::All,
+            _ => SelectionMode::Zone,
         }
     } else {
         current
@@ -887,7 +887,7 @@ mod capability_detection_tests {
         );
         assert_eq!(
             restored_selection_mode(SelectionMode::Off, KeyboardMode::Victus1Zone),
-            SelectionMode::Zone
+            SelectionMode::All
         );
         assert_eq!(
             restored_selection_mode(SelectionMode::All, KeyboardMode::PerKey),

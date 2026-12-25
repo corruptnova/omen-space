@@ -163,15 +163,26 @@ fn parse_sysfs_bool(raw: Option<&str>) -> Option<bool> {
 }
 
 /// Live NVIDIA cTGP / Dynamic Boost (PPAB) state from hp-wmi, `None` where the
-/// attribute is absent or unreadable (non Victus-S/OMEN thermal-profile boards).
+/// attribute is absent or unreadable (non Victus-S/OMEN thermal-profile boards),
+/// or no NVIDIA GPU is present.
 async fn read_gpu_boost_state() -> (Option<bool>, Option<bool>) {
     let base = if sysfs_exists("/sys/devices/platform/hp-wmi") {
         "/sys/devices/platform/hp-wmi"
     } else {
         "/sys/devices/platform/hp-omen"
     };
-    let ctgp = sysfs_read_async(&format!("{}/gpu_tgp", base)).await;
-    let ppab = sysfs_read_async(&format!("{}/gpu_ppab", base)).await;
+    read_gpu_boost_state_in(Path::new(base), Path::new("/sys/bus/pci/devices")).await
+}
+
+async fn read_gpu_boost_state_in(base: &Path, pci_root: &Path) -> (Option<bool>, Option<bool>) {
+    // Each read is a firmware call (WMI 0x21). Without the dGPU some BIOSes don't load
+    // the ACPI table it needs (\_SB.NPCF), so every status poll would log ACPI errors
+    // (#557).
+    if !crate::sysmon::gpu::nvidia_dgpu_present_in(pci_root) {
+        return (None, None);
+    }
+    let ctgp = sysfs_read_async(&base.join("gpu_tgp").to_string_lossy()).await;
+    let ppab = sysfs_read_async(&base.join("gpu_ppab").to_string_lossy()).await;
     (
         parse_sysfs_bool(ctgp.as_deref()),
         parse_sysfs_bool(ppab.as_deref()),
@@ -2061,7 +2072,40 @@ mod gpu_power_sync_tests {
 
 #[cfg(test)]
 mod gpu_boost_tests {
-    use super::parse_sysfs_bool;
+    use super::{parse_sysfs_bool, read_gpu_boost_state_in};
+
+    #[tokio::test]
+    async fn boost_state_is_read_only_while_an_nvidia_gpu_is_present() {
+        let root = std::env::temp_dir().join(format!("omen-gpu-boost-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (hp_wmi, pci) = (root.join("hp-wmi"), root.join("pci"));
+        std::fs::create_dir_all(&hp_wmi).unwrap();
+        std::fs::write(hp_wmi.join("gpu_tgp"), "0\n").unwrap();
+        std::fs::write(hp_wmi.join("gpu_ppab"), "1\n").unwrap();
+        let add_pci = |slot: &str, class: &str, vendor: &str| {
+            let dev = pci.join(slot);
+            std::fs::create_dir_all(&dev).unwrap();
+            std::fs::write(dev.join("class"), class).unwrap();
+            std::fs::write(dev.join("vendor"), vendor).unwrap();
+        };
+
+        // Only the AMD iGPU, plus an NVIDIA audio function that is not a GPU.
+        add_pci("0000:05:00.0", "0x030000\n", "0x1002\n");
+        add_pci("0000:01:00.1", "0x040300\n", "0x10de\n");
+        assert_eq!(read_gpu_boost_state_in(&hp_wmi, &pci).await, (None, None));
+
+        // The GPU shows up later: the state is read without a daemon restart.
+        add_pci("0000:01:00.0", "0x030200\n", "0x10de\n");
+        assert_eq!(
+            read_gpu_boost_state_in(&hp_wmi, &pci).await,
+            (Some(false), Some(true))
+        );
+
+        // And it stops again when the GPU goes away.
+        std::fs::remove_dir_all(pci.join("0000:01:00.0")).unwrap();
+        assert_eq!(read_gpu_boost_state_in(&hp_wmi, &pci).await, (None, None));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn parses_hp_wmi_boolean_attributes() {

@@ -1838,9 +1838,22 @@ impl RgbService {
         Ok(self.record_key_mapping_inner(index, key_name).await)
     }
 
-    async fn export_keymap_report(&self) -> String {
+    async fn export_keymap_report(
+        &self,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<String> {
+        crate::authz::require(
+            conn,
+            &hdr,
+            crate::authz::Level::Everyday,
+            "export keymap report",
+            "ExportKeymapReport",
+            "",
+        )
+        .await?;
         let wizard = self.inner.lock().await.wizard.clone();
-        wizard.export_keymap().await
+        Ok(wizard.export_keymap().await)
     }
     async fn save_per_key_map(
         &self,

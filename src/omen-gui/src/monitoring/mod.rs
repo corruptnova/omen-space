@@ -15,10 +15,7 @@ use std::rc::Rc;
 
 use crate::daemon_client;
 use crate::i18n;
-use charts::{
-    attach_chart_draw_callback, build_metric_switcher, push_history_sample, ChartMetric,
-    HistorySample,
-};
+use charts::{build_metric_switcher, ChartMetric, HistorySample, TelemetryChart};
 use drives_ui::{build_storage_row, drive_blocks, update_drive_rows, DriveRowUI};
 
 /* ─────────────────────────────────────────────────────────
@@ -231,11 +228,12 @@ fn build_dock_proc_column(icon_path: &str, title: &str, bar_class: &str) -> Dock
         .build();
     col.append(&load_bar);
 
-    // Row 3: Inline tabular telemetry readouts (Load · Power · Fan)
+    // Row 3: Inline tabular telemetry readouts (Load · Freq · Power · Fan).
+    // Non-homogeneous so short values (e.g. "14%") don't starve wider ones ("3207 MHz", "2100 RPM").
     let stats_row = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
-        .spacing(10)
-        .homogeneous(true)
+        .spacing(8)
+        .homogeneous(false)
         .build();
 
     let make_stat = |lbl: &str, initial: &str| -> (gtk::Box, gtk::Label) {
@@ -542,7 +540,7 @@ struct ProcPanelUI {
     container: gtk::Box,
     temp_label: gtk::Label,
     status_badge: gtk::Label,
-    drawing_area: gtk::DrawingArea,
+    chart: Rc<TelemetryChart>,
     load_val: gtk::Label,
     freq_val: gtk::Label,
     load_bar: gtk::ProgressBar,
@@ -555,6 +553,7 @@ fn build_proc_panel(
     title: &str,
     model_spec: &str,
     bar_class: &str,
+    chart: Rc<TelemetryChart>,
 ) -> ProcPanelUI {
     let panel = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -613,12 +612,8 @@ fn build_proc_panel(
 
     panel.append(&head);
 
-    // Live 60s Cairo telemetry chart
-    let drawing_area = gtk::DrawingArea::builder()
-        .hexpand(true)
-        .height_request(116)
-        .build();
-    panel.append(&drawing_area);
+    // Live 60s Cairo telemetry chart with Pango header labels
+    panel.append(&chart.widget);
 
     // Hairline divider
     panel.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
@@ -730,7 +725,7 @@ fn build_proc_panel(
         container: panel,
         temp_label,
         status_badge,
-        drawing_area,
+        chart,
         load_val,
         freq_val,
         load_bar,
@@ -792,8 +787,8 @@ struct NetPanel {
     panel: gtk::Box,
     route_badge: gtk::Label,
     history: net_chart::NetHistory,
-    throughput_chart: gtk::DrawingArea,
-    latency_chart: gtk::DrawingArea,
+    throughput_chart: net_chart::NetChart,
+    latency_chart: net_chart::NetChart,
     adapters: gtk::Box,
     /// `(adapter name, key label, value label)` of the rows in `adapters`, so a
     /// refresh only updates labels and rebuilds rows only when the list changes.
@@ -862,17 +857,21 @@ fn build_network_panel() -> NetPanel {
     // History charts: throughput (all connected adapters) and internet latency.
     let history = net_chart::new_history();
     let throughput_chart = net_chart::build_throughput_chart(history.clone());
-    throughput_chart.set_tooltip_text(Some(i18n::t("net_chart_throughput_tip")));
+    throughput_chart
+        .widget
+        .set_tooltip_text(Some(i18n::t("net_chart_throughput_tip")));
     let latency_chart = net_chart::build_latency_chart(history.clone());
-    latency_chart.set_tooltip_text(Some(i18n::t("net_chart_latency_tip")));
+    latency_chart
+        .widget
+        .set_tooltip_text(Some(i18n::t("net_chart_latency_tip")));
     let charts = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(14)
         .homogeneous(true)
         .margin_top(4)
         .build();
-    charts.append(&throughput_chart);
-    charts.append(&latency_chart);
+    charts.append(&throughput_chart.widget);
+    charts.append(&latency_chart.widget);
     panel.append(&charts);
 
     NetPanel {
@@ -1159,29 +1158,42 @@ pub fn build_monitor_page() -> gtk::Box {
         .homogeneous(true)
         .build();
 
+    let cpu_history = Rc::new(RefCell::new(vec![HistorySample::default(); 60]));
+    let gpu_history = Rc::new(RefCell::new(vec![HistorySample::default(); 60]));
+    let active_metric = Rc::new(RefCell::new(ChartMetric::Power));
+    let cpu_chart = Rc::new(TelemetryChart::new(
+        cpu_history,
+        active_metric.clone(),
+        cpu_max_watt,
+        (0.88, 0.27, 0.38),
+    ));
+    let gpu_chart = Rc::new(TelemetryChart::new(
+        gpu_history,
+        active_metric.clone(),
+        gpu_max_watt,
+        (0.17, 0.60, 0.95),
+    ));
+
     let cpu_panel = build_proc_panel(
         &crate::asset_resolver::get_asset_path("cpu.svg"),
         "CPU",
         &specs.cpu_spec,
         "os-prog-cpu",
+        cpu_chart,
     );
     let gpu_panel = build_proc_panel(
         &crate::asset_resolver::get_asset_path("gpu.svg"),
         "GPU",
         &specs.gpu_spec,
         "os-prog-gpu",
+        gpu_chart,
     );
 
     proc_row.append(&cpu_panel.container);
     proc_row.append(&gpu_panel.container);
 
     // Chart metric segmented pill (Power / Temp / Load)
-    let active_metric = Rc::new(RefCell::new(ChartMetric::Power));
-    let metric_pill = build_metric_switcher(
-        &cpu_panel.drawing_area,
-        &gpu_panel.drawing_area,
-        &active_metric,
-    );
+    let metric_pill = build_metric_switcher(&cpu_panel.chart, &gpu_panel.chart, &active_metric);
     let compute_hdr = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(12)
@@ -1395,27 +1407,10 @@ pub fn build_monitor_page() -> gtk::Box {
         page.append(&meta_strip);
     }
 
-    // ── Live History Buffers + Chart Callbacks ────────────────────────────────
-    let cpu_history = Rc::new(RefCell::new(vec![HistorySample::default(); 60]));
-    let gpu_history = Rc::new(RefCell::new(vec![HistorySample::default(); 60]));
+    // ── Live History State ────────────────────────────────────────────────────
     let cpu_temp_hist = Rc::new(RefCell::new(VecDeque::<i32>::new()));
     let gpu_temp_hist = Rc::new(RefCell::new(VecDeque::<i32>::new()));
     let last_throttle = Rc::new(RefCell::new(0u32));
-
-    attach_chart_draw_callback(
-        &cpu_panel.drawing_area,
-        cpu_history.clone(),
-        active_metric.clone(),
-        cpu_max_watt,
-        (0.88, 0.27, 0.38),
-    );
-    attach_chart_draw_callback(
-        &gpu_panel.drawing_area,
-        gpu_history.clone(),
-        active_metric,
-        gpu_max_watt,
-        (0.17, 0.60, 0.95),
-    );
 
     // ── Subscribe to Telemetry Stream ─────────────────────────────────────────
     daemon_client::subscribe_telemetry(move |stats| {
@@ -1559,30 +1554,22 @@ pub fn build_monitor_page() -> gtk::Box {
         }
 
         // Update 60s ring buffers
-        push_history_sample(
-            &cpu_history,
-            HistorySample {
-                power: stats.cpu_pwr.max(0.0),
-                temp: c_avg.max(0) as f64,
-                load_pct: (stats.cpu_load * 100.0).clamp(0.0, 100.0),
-                throttled: cpu_throttled,
+        cpu_panel.chart.push(HistorySample {
+            power: stats.cpu_pwr.max(0.0),
+            temp: c_avg.max(0) as f64,
+            load_pct: (stats.cpu_load * 100.0).clamp(0.0, 100.0),
+            throttled: cpu_throttled,
+        });
+        gpu_panel.chart.push(HistorySample {
+            power: if stats.gpu_pwr < 0.0 {
+                0.0
+            } else {
+                stats.gpu_pwr
             },
-            &cpu_panel.drawing_area,
-        );
-        push_history_sample(
-            &gpu_history,
-            HistorySample {
-                power: if stats.gpu_pwr < 0.0 {
-                    0.0
-                } else {
-                    stats.gpu_pwr
-                },
-                temp: g_avg.max(0) as f64,
-                load_pct: (stats.gpu_load * 100.0).clamp(0.0, 100.0),
-                throttled: gpu_throttled,
-            },
-            &gpu_panel.drawing_area,
-        );
+            temp: g_avg.max(0) as f64,
+            load_pct: (stats.gpu_load * 100.0).clamp(0.0, 100.0),
+            throttled: gpu_throttled,
+        });
 
         // Memory
         let ram_pct = (stats.ram_frac * 100.0).round() as i32;

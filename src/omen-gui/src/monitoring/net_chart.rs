@@ -54,14 +54,43 @@ pub(super) fn sample_from(net: &omen_types::NetworkTelemetry) -> NetSample {
     }
 }
 
-pub(super) fn push(history: &NetHistory, sample: NetSample, areas: &[&gtk::DrawingArea]) {
-    {
-        let mut h = history.borrow_mut();
-        h.remove(0);
-        h.push(sample);
+pub(super) enum NetChartKind {
+    Throughput,
+    Latency,
+}
+
+/// Network chart paired with native GTK (Pango) header labels so Unicode arrows
+/// and localized captions always benefit from font fallback.
+pub(super) struct NetChart {
+    pub(super) widget: gtk::Box,
+    da: gtk::DrawingArea,
+    max_lbl: gtk::Label,
+    caption_lbl: gtk::Label,
+    kind: NetChartKind,
+}
+
+impl NetChart {
+    fn refresh(&self, hist: &[NetSample]) {
+        let (max_text, caption_text) = match self.kind {
+            NetChartKind::Throughput => throughput_labels(hist),
+            NetChartKind::Latency => latency_labels(hist),
+        };
+        if self.max_lbl.label() != max_text {
+            self.max_lbl.set_label(&max_text);
+        }
+        if self.caption_lbl.label() != caption_text {
+            self.caption_lbl.set_label(&caption_text);
+        }
+        self.da.queue_draw();
     }
-    for a in areas {
-        a.queue_draw();
+}
+
+pub(super) fn push(history: &NetHistory, sample: NetSample, charts: &[&NetChart]) {
+    let mut h = history.borrow_mut();
+    h.remove(0);
+    h.push(sample);
+    for c in charts {
+        c.refresh(&h);
     }
 }
 
@@ -87,47 +116,113 @@ fn chart_area(height: i32) -> gtk::DrawingArea {
         .build()
 }
 
+fn build_chart_container(
+    kind: NetChartKind,
+    history: &NetHistory,
+    da: gtk::DrawingArea,
+) -> NetChart {
+    let max_lbl = gtk::Label::builder()
+        .halign(gtk::Align::Start)
+        .hexpand(true)
+        .css_classes(["os-net-chart-max"])
+        .build();
+    let caption_lbl = gtk::Label::builder()
+        .halign(gtk::Align::End)
+        .ellipsize(gtk::pango::EllipsizeMode::End)
+        .css_classes(["os-net-chart-caption"])
+        .build();
+    let header = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .build();
+    header.append(&max_lbl);
+    header.append(&caption_lbl);
+
+    let widget = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(2)
+        .hexpand(true)
+        .build();
+    widget.append(&header);
+    widget.append(&da);
+
+    let chart = NetChart {
+        widget,
+        da,
+        max_lbl,
+        caption_lbl,
+        kind,
+    };
+    chart.refresh(&history.borrow());
+    chart
+}
+
+fn throughput_max(hist: &[NetSample]) -> f64 {
+    let peak = hist
+        .iter()
+        .map(|s| s.rx_bps.max(s.tx_bps))
+        .fold(0.0, f64::max);
+    // Floor at 64 KB/s so an idle link does not magnify noise.
+    nice_ceiling(peak.max(64.0 * 1024.0))
+}
+
+fn throughput_labels(hist: &[NetSample]) -> (String, String) {
+    let max = throughput_max(hist);
+    let last = hist.last().copied().unwrap_or_default();
+    (
+        omen_types::format_rate(max),
+        format!(
+            "↓ {}  ↑ {}",
+            omen_types::format_rate(last.rx_bps),
+            omen_types::format_rate(last.tx_bps)
+        ),
+    )
+}
+
+fn latency_max(hist: &[NetSample]) -> f64 {
+    let peak = hist.iter().filter_map(|s| s.ping_ms).fold(0.0, f64::max);
+    // Floor at 20 ms: a 2 ms line should look low, not full-height.
+    nice_ceiling(peak.max(20.0))
+}
+
+fn latency_labels(hist: &[NetSample]) -> (String, String) {
+    let max = latency_max(hist);
+    let caption = match hist.last().and_then(|s| s.ping_ms) {
+        Some(ms) => format!("{} {:.1} ms", i18n::t("net_internet"), ms),
+        None => i18n::t("net_internet").to_string(),
+    };
+    (format!("{:.0} ms", max), caption)
+}
+
 /// Throughput chart (download + upload).
-pub(super) fn build_throughput_chart(history: NetHistory) -> gtk::DrawingArea {
-    let da = chart_area(96);
+pub(super) fn build_throughput_chart(history: NetHistory) -> NetChart {
+    let da = chart_area(78);
+    let hist_draw = history.clone();
     da.set_draw_func(move |widget, cr, w, h| {
-        let hist = history.borrow();
-        let peak = hist
-            .iter()
-            .map(|s| s.rx_bps.max(s.tx_bps))
-            .fold(0.0, f64::max);
-        // Floor at 64 KB/s so an idle link does not magnify noise.
-        let max = nice_ceiling(peak.max(64.0 * 1024.0));
+        let hist = hist_draw.borrow();
+        let max = throughput_max(&hist);
         let rx: Vec<Option<f64>> = hist.iter().map(|s| Some(s.rx_bps)).collect();
         let tx: Vec<Option<f64>> = hist.iter().map(|s| Some(s.tx_bps)).collect();
-        let last = hist.last().copied().unwrap_or_default();
         draw_chart(
             widget,
             cr,
             w,
             h,
             max,
-            &omen_types::format_rate(max),
             &[(&rx, RX_COLOR, true), (&tx, TX_COLOR, false)],
             &[],
-            &format!(
-                "↓ {}  ↑ {}",
-                omen_types::format_rate(last.rx_bps),
-                omen_types::format_rate(last.tx_bps)
-            ),
         );
     });
-    da
+    build_chart_container(NetChartKind::Throughput, &history, da)
 }
 
 /// Latency chart (internet target), with lost pings marked.
-pub(super) fn build_latency_chart(history: NetHistory) -> gtk::DrawingArea {
-    let da = chart_area(96);
+pub(super) fn build_latency_chart(history: NetHistory) -> NetChart {
+    let da = chart_area(78);
+    let hist_draw = history.clone();
     da.set_draw_func(move |widget, cr, w, h| {
-        let hist = history.borrow();
-        let peak = hist.iter().filter_map(|s| s.ping_ms).fold(0.0, f64::max);
-        // Floor at 20 ms: a 2 ms line should look low, not full-height.
-        let max = nice_ceiling(peak.max(20.0));
+        let hist = hist_draw.borrow();
+        let max = latency_max(&hist);
         let ping: Vec<Option<f64>> = hist.iter().map(|s| s.ping_ms).collect();
         let lost: Vec<usize> = hist
             .iter()
@@ -135,38 +230,21 @@ pub(super) fn build_latency_chart(history: NetHistory) -> gtk::DrawingArea {
             .filter(|(_, s)| s.ping_lost)
             .map(|(i, _)| i)
             .collect();
-        let caption = match hist.last().and_then(|s| s.ping_ms) {
-            Some(ms) => format!("{} {:.1} ms", i18n::t("net_internet"), ms),
-            None => i18n::t("net_internet").to_string(),
-        };
-        draw_chart(
-            widget,
-            cr,
-            w,
-            h,
-            max,
-            &format!("{:.0} ms", max),
-            &[(&ping, PING_COLOR, true)],
-            &lost,
-            &caption,
-        );
+        draw_chart(widget, cr, w, h, max, &[(&ping, PING_COLOR, true)], &lost);
     });
-    da
+    build_chart_container(NetChartKind::Latency, &history, da)
 }
 
 /// Shared line / area chart. Series values are drawn against `max`; `None`
 /// leaves a gap. `loss_marks` are sample indexes marked at the bottom edge.
-#[allow(clippy::too_many_arguments)]
 fn draw_chart(
     widget: &gtk::DrawingArea,
     cr: &gtk::cairo::Context,
     w: i32,
     h: i32,
     max: f64,
-    max_label: &str,
     series: &[Series<'_>],
     loss_marks: &[usize],
-    caption: &str,
 ) {
     let n = series.first().map(|s| s.0.len()).unwrap_or(0);
     if n < 2 || w <= 4 || h <= 4 {
@@ -175,7 +253,7 @@ fn draw_chart(
     let fg = widget.color();
     let (fr, fgc, fb) = (fg.red() as f64, fg.green() as f64, fg.blue() as f64);
     let (wf, hf) = (w as f64, h as f64);
-    let (pad_t, pad_b) = (18.0, 6.0);
+    let (pad_t, pad_b) = (4.0, 6.0);
     let chart_h = (hf - pad_t - pad_b).max(1.0);
     let step = wf / (n - 1) as f64;
     let y_of = |v: f64| pad_t + chart_h * (1.0 - (v / max).clamp(0.0, 1.0));
@@ -250,27 +328,6 @@ fn draw_chart(
         );
         let _ = cr.fill();
     }
-
-    cr.select_font_face(
-        "Sans",
-        gtk::cairo::FontSlant::Normal,
-        gtk::cairo::FontWeight::Normal,
-    );
-    cr.set_font_size(9.5);
-    cr.set_source_rgba(fr, fgc, fb, 0.45);
-    cr.move_to(2.0, 11.0);
-    let _ = cr.show_text(max_label);
-
-    cr.select_font_face(
-        "Sans",
-        gtk::cairo::FontSlant::Normal,
-        gtk::cairo::FontWeight::Bold,
-    );
-    cr.set_font_size(10.5);
-    let cw = cr.text_extents(caption).map(|e| e.width()).unwrap_or(60.0);
-    cr.set_source_rgba(fr, fgc, fb, 0.85);
-    cr.move_to((wf - cw - 4.0).max(60.0), 11.0);
-    let _ = cr.show_text(caption);
 }
 
 #[cfg(test)]
@@ -323,5 +380,30 @@ mod tests {
         // Not measured yet (no watcher): no loss mark.
         let idle = sample_from(&NetworkTelemetry::default());
         assert!(!idle.ping_lost);
+    }
+
+    #[test]
+    fn throughput_labels_include_arrows_and_idle_floor() {
+        let idle = [NetSample::default()];
+        let (max_lbl, caption) = throughput_labels(&idle);
+        assert_eq!(max_lbl, omen_types::format_rate(100_000.0));
+        assert!(caption.starts_with("↓ "));
+        assert!(caption.contains("  ↑ "));
+    }
+
+    #[test]
+    fn latency_labels_apply_floor_and_append_latest_ms() {
+        let idle = [NetSample::default()];
+        let (max_lbl, caption) = latency_labels(&idle);
+        assert_eq!(max_lbl, "20 ms");
+        assert_eq!(caption, i18n::t("net_internet"));
+
+        let active = [NetSample {
+            ping_ms: Some(12.34),
+            ..Default::default()
+        }];
+        let (max_lbl, caption) = latency_labels(&active);
+        assert_eq!(max_lbl, "20 ms");
+        assert_eq!(caption, format!("{} 12.3 ms", i18n::t("net_internet")));
     }
 }
