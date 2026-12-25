@@ -344,6 +344,37 @@ run_as_install_user() {
     setpriv --reuid="$SUDO_USER" --regid="$(id -g "$SUDO_USER")" --init-groups --reset-env "$@"
 }
 
+# Collect allowlisted graphical-session env vars for omen-tray so a post-update
+# relaunch keeps desktop integration (XDG_DATA_DIRS, XDG_CURRENT_DESKTOP, display, bus).
+collect_tray_env() {
+    local user_id="$1"
+    local -n out="$2"
+    local runtime_dir="/run/user/$user_id"
+    local bus_sock="$runtime_dir/bus"
+    local has_bus=0
+
+    out=("XDG_RUNTIME_DIR=$runtime_dir")
+    if [ -S "$bus_sock" ] && command -v systemctl &>/dev/null; then
+        local line key val
+        while IFS= read -r line; do
+            case "$line" in
+                DBUS_SESSION_BUS_ADDRESS=*|WAYLAND_DISPLAY=*|DISPLAY=*|XAUTHORITY=*|XDG_CURRENT_DESKTOP=*|XDG_SESSION_TYPE=*|XDG_DATA_DIRS=*|XDG_CONFIG_DIRS=*|LANG=*|LC_ALL=*)
+                    key="${line%%=*}"
+                    val="${line#*=}"
+                    if [[ ${#val} -ge 2 && ( "$val" == \'*\' || "$val" == \"*\" ) ]]; then
+                        val="${val:1:${#val}-2}"
+                    fi
+                    out+=("$key=$val")
+                    [[ "$key" == "DBUS_SESSION_BUS_ADDRESS" ]] && has_bus=1
+                    ;;
+            esac
+        done < <(run_as_install_user env "XDG_RUNTIME_DIR=$runtime_dir" "DBUS_SESSION_BUS_ADDRESS=unix:path=$bus_sock" systemctl --user show-environment 2>/dev/null || true)
+    fi
+    if [ "$has_bus" -eq 0 ] && [ -S "$bus_sock" ]; then
+        out+=("DBUS_SESSION_BUS_ADDRESS=unix:path=$bus_sock")
+    fi
+}
+
 rustc_meets_min_version() {
     local rustc_bin="$1"
     [[ -x "$rustc_bin" ]] || return 1
@@ -637,7 +668,9 @@ EOF
         if [ -d "/run/user/$user_id" ]; then
             echo "Starting omen-tray for $SUDO_USER..."
             killall -q -u "$SUDO_USER" omen-tray 2>/dev/null || true
-            (cd / && run_as_install_user env XDG_RUNTIME_DIR="/run/user/$user_id" setsid /usr/bin/omen-tray) </dev/null >/dev/null 2>&1 &
+            local tray_env=()
+            collect_tray_env "$user_id" tray_env
+            (cd / && run_as_install_user env "${tray_env[@]}" setsid /usr/bin/omen-tray) </dev/null >/dev/null 2>&1 &
         fi
     fi
 

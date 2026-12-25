@@ -257,6 +257,8 @@ static const char *const omen_timed_thermal_profile_boards[] = {
 #define HPWMI_MACRO_TABLE_SIZE 4096
 
 static DEFINE_MUTEX(hp_wmi_macro_mutex);
+/* Outer lock serializing enable/disable + sysfs_update_group (lock order: toggle -> macro). */
+static DEFINE_MUTEX(hp_wmi_macro_toggle_mutex);
 static u8 *hp_wmi_macro_table_cache;
 
 static bool hp_wmi_macro_keys_enabled;
@@ -2223,10 +2225,13 @@ static ssize_t macro_keys_enable_store(struct device *dev,
 	if (ret)
 		return ret;
 
+	mutex_lock(&hp_wmi_macro_toggle_mutex);
 	if (enable) {
 		ret = hp_wmi_macro_key_setup();
-		if (ret)
+		if (ret) {
+			mutex_unlock(&hp_wmi_macro_toggle_mutex);
 			return ret;
+		}
 	} else {
 		hp_wmi_macro_key_disable();
 	}
@@ -2234,6 +2239,7 @@ static ssize_t macro_keys_enable_store(struct device *dev,
 	ret = sysfs_update_group(&dev->kobj, &hp_wmi_macro_group);
 	if (ret)
 		pr_warn("Failed to update macro_table sysfs visibility (%d)\n", ret);
+	mutex_unlock(&hp_wmi_macro_toggle_mutex);
 
 	return count;
 }
@@ -4912,6 +4918,10 @@ static const struct dmi_system_id broken_omen_hpc_guid_boards[] __initconst = {
 	{
 		/* 8F21: HyperX OMEN Gaming Laptop 16-ap1xxx (#430) */
 		.matches = { DMI_MATCH(DMI_BOARD_NAME, "8F21") },
+	},
+	{
+		/* 8F1D: BIOS F.06 aborts the HPC query in WMBX/WMBA (#560). */
+		.matches = { DMI_MATCH(DMI_BOARD_NAME, "8F1D") },
 	},
 	{ /* 88F7: OMEN by HP Laptop 17-ck0xxx (#416, #418) */
 		.matches = { DMI_MATCH(DMI_BOARD_NAME, "88F7") },
