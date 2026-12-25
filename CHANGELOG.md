@@ -14,6 +14,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 - **Crash guard losing track of a BIOS undervolt (`omen-space-daemon`, `setup.sh`):** The BIOS keeps applying an offset at every boot, but the crash guard could forget that it was set in OMEN Space and then never reset it. The guard's record is now flushed to disk and written before the BIOS gets a new offset, a reset that fails after a crash is tried again at the next start, and a BIOS that doesn't answer is no longer taken for one without undervolt support. `setup.sh uninstall` removes an offset set in OMEN Space from the BIOS, and the Arch package says that it stays.
+- **BIOS undervolt safety (`omen-space-daemon`, `omen-gui`):**
+  - Restarting the daemon no longer gets around the limit of 50 mV per reboot when the CPU's voltage register can't be read (Secure Boot lockdown). Replies meant for another program are no longer taken for the core offset.
+  - A crash on a kernel without the OMEN Space driver is now noticed by the next session that has it, and changing offsets there is refused instead of erasing an earlier crash from the record.
+  - The daemon waits for an `hp-wmi` driver that is still loading, so that the crash guard isn't off for that session.
+  - Changing only a power limit no longer brings back an offset that the crash guard has just reset.
+  - An overvolt stored by another tool is shown and can be removed, and an offset below the usual limit is kept as it is instead of being changed to that limit.
+  - Importing a settings backup reports the undervolt as skipped on these laptops, because the BIOS stores it.
+  - Reading the undervolt state asks the BIOS at most once per second.
 
 ### Security
 - **Accessible & bounded daemon reports (`omen-space-daemon`):** Moved root-written diagnostic, keymap, and triage bundle files out of `/tmp` into `/var/lib/omen-space-daemon/reports` (atomic `O_CREAT | O_EXCL | O_NOFOLLOW` writes, mode `0644`). This fixes `PrivateTmp=true` hiding exported files from users under systemd, closes symlink-overwrite risks on non-isolated setups such as OpenRC, sanitizes board IDs in keymap filenames, removes staging `omen-triage-*` directories after archiving while keeping only the 5 newest `.tar.gz` bundles, and adds `authz::Level::Everyday` checks to `GenerateTriageBundle` and `ExportKeymapReport`.
