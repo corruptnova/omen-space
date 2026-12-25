@@ -57,6 +57,7 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("custom_curve_hint", "拖动控制点以调整风扇转速。双击添加控制点，右键单击控制点将其删除。"),
     ("link_fans", "联动风扇（单曲线）"),
     ("link_fans_tooltip", "像自动模式一样，根据 CPU/GPU 中较高的温度用同一条曲线同时驱动两个风扇。"),
+    ("preset_cpu_only_note", "正在编辑 CPU 曲线，GPU 曲线保持不变。"),
     ("cpu", "CPU"),
     ("gpu", "GPU"),
     ("apply", "应用"),

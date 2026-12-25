@@ -48,6 +48,7 @@ pub fn show_fan_curve_editor(
     preset_name: &str,
     points: Vec<(f64, f64)>,
     linked_fans: bool,
+    has_gpu_curve: bool,
     on_save: impl Fn(Vec<(f64, f64)>, bool) + 'static,
     on_delete: impl Fn() + 'static,
 ) {
@@ -95,6 +96,21 @@ pub fn show_fan_curve_editor(
         .halign(gtk::Align::Start)
         .build();
     vbox.append(&link_chk);
+
+    let gpu_note = gtk::Label::builder()
+        .label(i18n::t("preset_cpu_only_note"))
+        .css_classes(["os-section-desc"])
+        .halign(gtk::Align::Start)
+        .xalign(0.0)
+        .wrap(true)
+        .visible(has_gpu_curve && !linked_fans)
+        .build();
+    vbox.append(&gpu_note);
+
+    let gpu_note_toggle = gpu_note.clone();
+    link_chk.connect_toggled(move |chk| {
+        gpu_note_toggle.set_visible(has_gpu_curve && !chk.is_active());
+    });
 
     let pts = Rc::new(RefCell::new(points));
 

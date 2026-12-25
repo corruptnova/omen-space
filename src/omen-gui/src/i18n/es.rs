@@ -56,6 +56,7 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("custom_curve_hint", "Arrastra los puntos para ajustar la velocidad del ventilador. Doble clic para añadir un punto, clic derecho sobre un punto para quitarlo."),
     ("link_fans", "Vincular ventiladores (curva única)"),
     ("link_fans_tooltip", "Controla ambos ventiladores juntos con una sola curva según la temperatura más alta entre CPU y GPU, como en el modo Auto."),
+    ("preset_cpu_only_note", "Editando la curva de la CPU. La curva de la GPU no cambia."),
     ("cpu", "CPU"),
     ("gpu", "GPU"),
     ("apply", "Aplicar"),

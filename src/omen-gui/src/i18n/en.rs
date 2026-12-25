@@ -57,6 +57,7 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("custom_curve_hint", "Drag points to adjust fan speed. Double-click to add a point, right-click a point to remove it."),
     ("link_fans", "Link fans (single curve)"),
     ("link_fans_tooltip", "Drive both fans together from one curve using the hotter CPU/GPU temperature, like Auto mode."),
+    ("preset_cpu_only_note", "Editing the CPU curve. The GPU curve is unchanged."),
     ("cpu", "CPU"),
     ("gpu", "GPU"),
     ("apply", "Apply"),

@@ -1430,28 +1430,24 @@ fn add_preset_to_box(
         let p_btn_save2 = p_btn_edit.clone();
         let current = preset_edit.borrow().clone();
         if let Some(w) = win.root().and_downcast::<gtk::ApplicationWindow>() {
+            let has_gpu_curve = current.gpu_points.is_some();
             crate::fan_curve_editor::show_fan_curve_editor(
                 &w,
                 &p_n,
                 current.points,
                 current.linked_fans,
+                has_gpu_curve,
                 move |new_pts, new_linked| {
                     let updated = {
                         let mut stored = preset_save.borrow_mut();
                         stored.points = new_pts.clone();
                         stored.linked_fans = new_linked;
-                        if new_linked {
-                            stored.gpu_points = None;
-                        }
                         stored.clone()
                     };
                     let mut p = crate::fan_presets::load_presets();
                     if let Some(x) = p.iter_mut().find(|x| x.name == p_n1) {
                         x.points = updated.points.clone();
                         x.linked_fans = updated.linked_fans;
-                        if updated.linked_fans {
-                            x.gpu_points = None;
-                        }
                         crate::fan_presets::save_presets(&p);
                     }
                     if p_btn_save2.is_active() {

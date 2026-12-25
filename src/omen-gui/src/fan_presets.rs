@@ -104,6 +104,20 @@ mod tests {
         assert!(json.contains("\"linked_fans\":true"));
         assert!(!json.contains("gpu_points"));
         assert_eq!(preset.gpu_curve_payload(), Some(String::new()));
+
+        let linked_with_saved_gpu = FanPreset {
+            name: "SharedKeepGpu".to_string(),
+            points: vec![(40.0, 0.0), (100.0, 100.0)],
+            linked_fans: true,
+            gpu_points: Some(vec![(45.0, 20.0), (95.0, 100.0)]),
+        };
+        let kept_json = serde_json::to_string(&linked_with_saved_gpu).unwrap();
+        assert!(kept_json.contains("\"linked_fans\":true"));
+        assert!(kept_json.contains("\"gpu_points\""));
+        assert_eq!(
+            linked_with_saved_gpu.gpu_curve_payload(),
+            Some(String::new())
+        );
     }
 
     #[test]

@@ -57,6 +57,7 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("custom_curve_hint", "Trascina i punti per regolare la velocità delle ventole. Doppio clic per aggiungere un punto, clic destro su un punto per rimuoverlo."),
     ("link_fans", "Collega ventole (curva unica)"),
     ("link_fans_tooltip", "Controlla entrambe le ventole insieme con una sola curva in base alla temperatura più alta tra CPU e GPU, come in modalità Auto."),
+    ("preset_cpu_only_note", "Stai modificando la curva della CPU. La curva della GPU resta invariata."),
     ("cpu", "CPU"),
     ("gpu", "GPU"),
     ("apply", "Applica"),

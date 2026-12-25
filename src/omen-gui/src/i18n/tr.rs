@@ -57,6 +57,7 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("custom_curve_hint", "Fan hızını ayarlamak için noktaları sürükleyin. Nokta eklemek için çift tıklayın, silmek için noktaya sağ tıklayın."),
     ("link_fans", "Fanları bağla (tek eğri)"),
     ("link_fans_tooltip", "Auto modunda olduğu gibi her iki fanı daha sıcak olan CPU/GPU sıcaklığına göre tek eğriyle sürer."),
+    ("preset_cpu_only_note", "CPU eğrisini düzenliyorsunuz. GPU eğrisi değişmez."),
     ("cpu", "CPU"),
     ("gpu", "GPU"),
     ("apply", "Uygula"),
