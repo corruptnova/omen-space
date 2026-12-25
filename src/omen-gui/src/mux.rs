@@ -179,49 +179,48 @@ pub fn build_page() -> gtk::Box {
     hdr_row.append(&fw_mode_badge);
     page.append(&hdr_row);
 
-    // ── No Hardware MUX Banner (only when available == false) ─
+    // ── No Hardware MUX / Locked Board Banner ───────────────
     let no_mux_card = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(12)
         .css_classes(["os-panel"])
         .visible(false)
         .build();
-    no_mux_card.append(
-        &gtk::Image::builder()
-            .icon_name("os-info-symbolic")
-            .pixel_size(20)
-            .css_classes(["accent"])
-            .valign(gtk::Align::Center)
-            .build(),
-    );
+    let no_mux_icon = gtk::Image::builder()
+        .icon_name("os-info-symbolic")
+        .pixel_size(20)
+        .css_classes(["accent"])
+        .valign(gtk::Align::Center)
+        .build();
+    no_mux_card.append(&no_mux_icon);
     let no_mux_txt = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(2)
         .hexpand(true)
         .build();
-    no_mux_txt.append(
-        &gtk::Label::builder()
-            .label(i18n::t("mux_not_available_title"))
-            .css_classes(["chip-title"])
-            .halign(gtk::Align::Start)
-            .build(),
-    );
-    no_mux_txt.append(
-        &gtk::Label::builder()
-            .label(i18n::t("mux_not_available_desc"))
-            .css_classes(["os-section-desc"])
-            .halign(gtk::Align::Start)
-            .wrap(true)
-            .build(),
-    );
+    let no_mux_title = gtk::Label::builder()
+        .label(i18n::t("mux_not_available_title"))
+        .css_classes(["chip-title"])
+        .halign(gtk::Align::Start)
+        .build();
+    no_mux_txt.append(&no_mux_title);
+    let no_mux_desc = gtk::Label::builder()
+        .label(i18n::t("mux_not_available_desc"))
+        .css_classes(["os-section-desc"])
+        .halign(gtk::Align::Start)
+        .wrap(true)
+        .build();
+    no_mux_txt.append(&no_mux_desc);
     no_mux_card.append(&no_mux_txt);
     page.append(&no_mux_card);
 
     // ── Compact MUX Mode Cards (gated by hardware support) ───
+    // Start locked until the daemon confirms the board supports MUX switching.
     let modes_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(12)
         .homogeneous(true)
+        .sensitive(false)
         .build();
 
     let (btn_hybrid, wrap_hybrid) = build_compact_mux_card(
@@ -514,6 +513,9 @@ pub fn build_page() -> gtk::Box {
     let wi_load = wrap_integrated.clone();
     let modes_box_load = modes_box.clone();
     let no_mux_load = no_mux_card.clone();
+    let no_mux_icon_load = no_mux_icon.clone();
+    let no_mux_title_load = no_mux_title.clone();
+    let no_mux_desc_load = no_mux_desc.clone();
     let badge_load = fw_mode_badge.clone();
     let disp_badge_load = disp_routing_badge.clone();
     let displays_row_load = displays_row.clone();
@@ -529,6 +531,10 @@ pub fn build_page() -> gtk::Box {
             if let Ok(info) = serde_json::from_str::<serde_json::Value>(&json) {
                 let available = info
                     .get("available")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let board_mux_supported = info
+                    .get("board_mux_supported")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
                 let confirmed_mode = info
@@ -556,8 +562,22 @@ pub fn build_page() -> gtk::Box {
                     .and_then(|v| v.as_bool())
                     .unwrap_or_else(|| supported.contains(&"advanced"));
 
-                modes_box_load.set_visible(available && !supported.is_empty());
-                no_mux_load.set_visible(!available || supported.is_empty());
+                let locked = should_lock_mux_controls(available, board_mux_supported, &supported);
+                let has_sysfs_modes = available && !supported.is_empty();
+                modes_box_load.set_visible(has_sysfs_modes);
+                modes_box_load.set_sensitive(!locked);
+                no_mux_load.set_visible(locked);
+                if has_sysfs_modes && !board_mux_supported {
+                    no_mux_icon_load.set_icon_name(Some("os-warning-symbolic"));
+                    no_mux_icon_load.set_css_classes(&["warning"]);
+                    no_mux_title_load.set_label(i18n::t("mux_board_locked_title"));
+                    no_mux_desc_load.set_label(i18n::t("mux_board_locked_desc"));
+                } else {
+                    no_mux_icon_load.set_icon_name(Some("os-info-symbolic"));
+                    no_mux_icon_load.set_css_classes(&["accent"]);
+                    no_mux_title_load.set_label(i18n::t("mux_not_available_title"));
+                    no_mux_desc_load.set_label(i18n::t("mux_not_available_desc"));
+                }
                 badge_load.set_visible(available);
 
                 if available {
@@ -736,4 +756,26 @@ fn build_compact_mux_card(
         .build();
     wrap.append(&btn);
     (btn, wrap)
+}
+
+fn should_lock_mux_controls(
+    available: bool,
+    board_mux_supported: bool,
+    supported_modes: &[&str],
+) -> bool {
+    !available || !board_mux_supported || supported_modes.is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_lock_mux_controls;
+
+    #[test]
+    fn lock_mux_controls_when_board_has_no_mux_switch() {
+        let modes = ["hybrid", "discrete"];
+        assert!(should_lock_mux_controls(true, false, &modes));
+        assert!(should_lock_mux_controls(false, true, &modes));
+        assert!(should_lock_mux_controls(true, true, &[]));
+        assert!(!should_lock_mux_controls(true, true, &modes));
+    }
 }

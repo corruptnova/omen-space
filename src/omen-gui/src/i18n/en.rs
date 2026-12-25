@@ -302,6 +302,8 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("restart_now", "Restart Now"),
     ("mux_not_available_title", "No Hardware MUX Switch Detected"),
     ("mux_not_available_desc", "This device does not expose a hardware BIOS MUX switch. Hybrid graphics switching on Linux uses PRIME Render Offload."),
+    ("mux_board_locked_title", "MUX Switching Locked on This Model"),
+    ("mux_board_locked_desc", "This laptop model is marked as not supporting hardware MUX switching. Mode cards are disabled to prevent display issues; hybrid graphics on Linux use PRIME Render Offload."),
     ("mux_mode_unsupported", "This GPU MUX mode is not supported by your device BIOS."),
     ("mux_hardware_group", "Hardware &amp; Display"),
     ("mux_displays_row", "Connected Display Outputs"),
