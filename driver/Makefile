@@ -18,22 +18,18 @@ VERSION := $(shell grep -oP 'PACKAGE_VERSION="\K[^"]+' dkms.conf 2>/dev/null || 
 # Current directory
 PWD := $(shell pwd)
 
-# Detect if the running kernel was compiled with Clang
-LLVM_DETECTED := $(shell grep -iq clang /proc/version && echo 1 || echo 0)
-LLVM ?= $(LLVM_DETECTED)
+# Pass an explicitly empty LLVM to kbuild for GCC, even if the environment
+# selected Clang for another kernel. Use the caller's setting without a config.
+target_llvm = $(shell if test -r "$(KDIR)/.config"; then grep -qs '^CONFIG_CC_IS_CLANG=y$$' "$(KDIR)/.config" && printf 1; else printf %s "$(filter-out 0,$(LLVM))"; fi)
 
 # Default target
 all: modules
 
 modules:
-ifeq ($(LLVM),1)
-	$(MAKE) LLVM=1 -C $(KDIR) M=$(PWD) modules
-else
-	$(MAKE) -C $(KDIR) M=$(PWD) modules
-endif
+	$(MAKE) LLVM="$(target_llvm)" -C "$(KDIR)" M="$(PWD)" modules
 
 modules_install:
-	$(MAKE) -C $(KDIR) M=$(PWD) modules_install
+	$(MAKE) LLVM="$(target_llvm)" -C "$(KDIR)" M="$(PWD)" modules_install
 
 # Clean target
 clean:
@@ -41,7 +37,7 @@ clean:
 	rm -rf *.pkg.tar.zst
 
 install: all
-	$(MAKE) -C $(KDIR) M=$(PWD) modules_install
+	$(MAKE) LLVM="$(target_llvm)" -C "$(KDIR)" M="$(PWD)" modules_install
 	depmod -a
 
 install-dkms:
