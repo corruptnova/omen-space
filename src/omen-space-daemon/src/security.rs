@@ -572,11 +572,28 @@ pub(crate) fn undervolt_check(lock: Option<&str>) -> SecurityCheck {
             vec![],
         ),
         Some("bios") => check("undervolt", SecurityLevel::Ok, "Locked by the BIOS", vec![]),
+        Some("bios_managed") => check(
+            "undervolt",
+            SecurityLevel::Ok,
+            "Managed by the BIOS",
+            vec![
+                "The BIOS blocks voltage changes while the system is running".to_string(),
+                "It applies its stored core offset at every boot".to_string(),
+                "An offset set here is reset to 0 after a crash, freeze or power loss".to_string(),
+                "Changing it needs the administrator password".to_string(),
+            ],
+        ),
         _ => check("undervolt", SecurityLevel::Info, "Not available", vec![]),
     }
 }
 
 fn check_undervolt() -> SecurityCheck {
+    if crate::bios_undervolt::BiosUndervolt::system()
+        .stored_mv()
+        .is_some()
+    {
+        return undervolt_check(Some("bios_managed"));
+    }
     let model = cpu_model();
     let amd = model.to_uppercase().contains("AMD");
     let available = if amd {
@@ -972,6 +989,13 @@ mod tests {
             undervolt_check(Some("unavailable")).level,
             SecurityLevel::Info
         );
+        // Set through the BIOS: there is no trial to promise.
+        let bios = undervolt_check(Some("bios_managed"));
+        assert_eq!(
+            (bios.level, bios.value.as_str()),
+            (SecurityLevel::Ok, "Managed by the BIOS")
+        );
+        assert!(!bios.details.iter().any(|d| d.contains("unless kept")));
     }
 
     #[test]

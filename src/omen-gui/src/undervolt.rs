@@ -979,6 +979,7 @@ pub fn build_tuning_page() -> gtk::Box {
     // TCC Offset (Termal Tetikleme Sıcaklığı)
     let tj_max_state = Rc::new(RefCell::new(100i32));
     let is_voltage_locked = Rc::new(RefCell::new(false));
+    let is_bios_managed = Rc::new(std::cell::Cell::new(false));
     let is_tcc_locked = Rc::new(RefCell::new(false));
     let loaded_core_mv = Rc::new(RefCell::new(0i32));
     let loaded_cache_mv = Rc::new(RefCell::new(0i32));
@@ -1070,11 +1071,13 @@ pub fn build_tuning_page() -> gtk::Box {
         .build();
 
     let core_val_c = core_val.clone();
+    let core_s_apply = core_scale.clone();
     let pl1_s_apply = pl1_scale.clone();
     let pl2_s_apply = pl2_scale.clone();
     let cache_s_apply = cache_scale.clone();
     let tcc_s_apply = tcc_scale.clone();
     let v_locked_apply = is_voltage_locked.clone();
+    let bios_managed_apply = is_bios_managed.clone();
     let tcc_locked_apply = is_tcc_locked.clone();
     let loaded_core_apply = loaded_core_mv.clone();
     let loaded_cache_apply = loaded_cache_mv.clone();
@@ -1090,17 +1093,41 @@ pub fn build_tuning_page() -> gtk::Box {
         let tcc = tcc_s_apply.value().round() as i32;
 
         // Only call SetOffset when voltage controls are supported and changed (#313)
-        if !*v_locked_apply.borrow()
-            && (core_mv != *loaded_core_apply.borrow() || cache_mv != *loaded_cache_apply.borrow())
-        {
+        let offsets_changed =
+            core_mv != *loaded_core_apply.borrow() || cache_mv != *loaded_cache_apply.borrow();
+        if sends_offsets(
+            *v_locked_apply.borrow(),
+            bios_managed_apply.get(),
+            core_mv,
+            offsets_changed,
+        ) {
             let loaded_c = loaded_core_apply.clone();
             let loaded_ca = loaded_cache_apply.clone();
             let wt = warn_title_apply.clone();
             let wd = warn_desc_apply.clone();
             let bd = badge_apply.clone();
+            let core_s = core_s_apply.clone();
+            let bios_managed = bios_managed_apply.get();
             let root = btn.root();
             let (prev_core, prev_cache) = (*loaded_c.borrow(), *loaded_ca.borrow());
             glib::spawn_future_local(async move {
+                if bios_managed {
+                    // Say so before asking for the administrator password.
+                    let state = crate::daemon_client::get_undervolt_state_async()
+                        .await
+                        .ok()
+                        .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
+                        .unwrap_or_default();
+                    if let Some(refusal) = step_too_large(&state, core_mv) {
+                        // Left where it was, the slider would look accepted.
+                        core_s.set_value(f64::from(refusal.saved_mv));
+                        *loaded_c.borrow_mut() = refusal.saved_mv;
+                        let waiting = bios_reboot_pending(&state).unwrap_or(false);
+                        show_bios_status(&wt, &wd, &bd, waiting, Some(&refusal.message));
+                        crate::undervolt_trial::toast(root.as_ref(), &refusal.message);
+                        return;
+                    }
+                }
                 let r1 = crate::daemon_client::set_offset_async("core".to_string(), core_mv).await;
                 let r2 =
                     crate::daemon_client::set_offset_async("cache".to_string(), cache_mv).await;
@@ -1114,6 +1141,20 @@ pub fn build_tuning_page() -> gtk::Box {
                 if ok1 && ok2 {
                     *loaded_c.borrow_mut() = core_mv;
                     *loaded_ca.borrow_mut() = cache_mv;
+                    if bios_managed {
+                        // Stored for the next boot: nothing to try out now.
+                        let waiting = crate::daemon_client::get_undervolt_state_async()
+                            .await
+                            .ok()
+                            .and_then(|json| serde_json::from_str(&json).ok())
+                            .and_then(|state| bios_reboot_pending(&state))
+                            .unwrap_or(true);
+                        show_bios_status(&wt, &wd, &bd, waiting, None);
+                        if waiting {
+                            crate::undervolt_trial::toast(root.as_ref(), i18n::t("uv_bios_reboot"));
+                        }
+                        return;
+                    }
                     // Large offsets are on trial: ask whether to keep them.
                     crate::undervolt_trial::offer_keep(
                         root, prev_core, prev_cache, loaded_c, loaded_ca,
@@ -1121,6 +1162,8 @@ pub fn build_tuning_page() -> gtk::Box {
                     .await;
                 } else if denied {
                     crate::undervolt_trial::toast(root.as_ref(), i18n::t("uv_not_authorized"));
+                } else if bios_managed {
+                    crate::undervolt_trial::toast(root.as_ref(), i18n::t("uv_bios_failed"));
                 } else {
                     wt.set_label(i18n::t("uv_lock_title"));
                     wd.set_label(i18n::t("uv_lock_desc"));
@@ -1174,6 +1217,7 @@ pub fn build_tuning_page() -> gtk::Box {
 
     let tj_max_load = tj_max_state.clone();
     let v_locked_load = is_voltage_locked.clone();
+    let bios_managed_load = is_bios_managed.clone();
     let tcc_locked_load = is_tcc_locked.clone();
     let loaded_core_load = loaded_core_mv.clone();
     let loaded_cache_load = loaded_cache_mv.clone();
@@ -1202,6 +1246,12 @@ pub fn build_tuning_page() -> gtk::Box {
                 is_amd_load.set(is_amd);
                 if let Some(v_locked) = state.get("voltage_locked").and_then(|v| v.as_bool()) {
                     locked = locked || v_locked;
+                }
+                let bios_waiting = bios_reboot_pending(&state);
+                bios_managed_load.set(bios_waiting.is_some());
+                if bios_waiting.is_some() {
+                    // Locked at runtime, but adjustable through the BIOS.
+                    locked = false;
                 }
                 *v_locked_load.borrow_mut() = locked;
 
@@ -1261,7 +1311,22 @@ pub fn build_tuning_page() -> gtk::Box {
                     tcc_s_load.set_range(tcc_min, tcc_max);
                 }
 
-                if locked && !is_amd {
+                if let Some(waiting) = bios_waiting {
+                    show_bios_status(
+                        &warn_title_clone,
+                        &warn_desc_clone,
+                        &badge_load,
+                        waiting,
+                        None,
+                    );
+                    cache_row_clone.set_visible(false);
+                    core_row_clone.set_subtitle(&format!(
+                        "{} ({} mV – {} mV)",
+                        i18n::t("core_offset_sub"),
+                        core_min as i32,
+                        core_max as i32
+                    ));
+                } else if locked && !is_amd {
                     warn_title_clone.set_label(i18n::t("uv_unsupported_title"));
                     warn_desc_clone
                         .set_label(&i18n::t("uv_unsupported_desc").replace("{}", &cpu_spec_str));
@@ -1476,4 +1541,144 @@ pub fn build_tuning_page() -> gtk::Box {
     });
 
     page
+}
+
+/// Voltage control through the HP BIOS (`backend` in the daemon's undervolt
+/// state): whether a stored offset still waits for a reboot. `None` when the
+/// offsets are applied directly.
+fn bios_reboot_pending(state: &serde_json::Value) -> Option<bool> {
+    (state.get("backend")?.as_str()? == "bios").then(|| {
+        state
+            .get("reboot_pending")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    })
+}
+
+/// Whether Apply sends the voltage offsets to the daemon. The BIOS may hold an
+/// offset set in another tool: applying it unchanged still tells the daemon to
+/// guard it against crashes.
+fn sends_offsets(locked: bool, bios_managed: bool, core_mv: i32, changed: bool) -> bool {
+    !locked && (changed || (bios_managed && core_mv != 0))
+}
+
+/// An offset the daemon would not store for now.
+struct Refusal {
+    message: String,
+    /// The offset that stays stored instead.
+    saved_mv: i32,
+}
+
+/// Why the daemon would refuse this offset for now, if it would.
+fn step_too_large(state: &serde_json::Value, core_mv: i32) -> Option<Refusal> {
+    let lowest = state.get("core_min_before_reboot")?.as_i64()?;
+    let saved = state.get("offsets")?.get("core")?.as_i64()?;
+    (i64::from(core_mv) < lowest).then(|| Refusal {
+        message: i18n::t("uv_bios_step").replace("{}", &lowest.to_string()),
+        saved_mv: saved as i32,
+    })
+}
+
+/// Banner text while the BIOS manages the offset. `refused` says why the last
+/// Apply saved nothing.
+fn bios_banner(reboot_pending: bool, refused: Option<&str>) -> String {
+    let reboot = reboot_pending.then(|| i18n::t("uv_bios_reboot"));
+    [refused, reboot, Some(i18n::t("uv_bios_desc"))]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn show_bios_status(
+    title: &gtk::Label,
+    desc: &gtk::Label,
+    badge: &gtk::Label,
+    reboot_pending: bool,
+    refused: Option<&str>,
+) {
+    title.set_label(i18n::t("uv_bios_title"));
+    desc.set_label(&bios_banner(reboot_pending, refused));
+    if refused.is_some() {
+        badge.set_label(i18n::t("uv_bios_not_saved_badge"));
+        badge.set_css_classes(&["badge-warn"]);
+    } else if reboot_pending {
+        badge.set_label(i18n::t("uv_bios_reboot_badge"));
+        badge.set_css_classes(&["badge-warn"]);
+    } else {
+        badge.set_label("BIOS OK");
+        badge.set_css_classes(&["badge-ok"]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn bios_route_is_read_from_the_daemon_state() {
+        let waiting = json!({"backend": "bios", "reboot_pending": true});
+        assert_eq!(bios_reboot_pending(&waiting), Some(true));
+        let applied = json!({"backend": "bios", "reboot_pending": false});
+        assert_eq!(bios_reboot_pending(&applied), Some(false));
+        assert_eq!(bios_reboot_pending(&json!({"backend": "msr"})), None);
+        // A daemon from before the BIOS route reports no backend.
+        assert_eq!(bios_reboot_pending(&json!({"available": true})), None);
+    }
+
+    #[test]
+    fn apply_registers_a_bios_offset_that_was_set_elsewhere() {
+        // The slider already shows it, but the daemon only guards offsets that
+        // were applied here.
+        assert!(sends_offsets(false, true, -135, false));
+        assert!(!sends_offsets(false, true, 0, false), "nothing to guard");
+        assert!(sends_offsets(false, true, 0, true), "removing it");
+    }
+
+    #[test]
+    fn apply_sends_direct_offsets_only_when_changed() {
+        assert!(sends_offsets(false, false, -50, true));
+        assert!(!sends_offsets(false, false, -50, false));
+        assert!(!sends_offsets(true, false, -50, true), "locked CPU");
+    }
+
+    #[test]
+    fn too_large_a_step_names_the_lowest_offset_for_now() {
+        assert_ne!(
+            i18n::t("uv_bios_step"),
+            "uv_bios_step",
+            "missing translation"
+        );
+        let state = json!({
+            "backend": "bios", "core_min_before_reboot": -50, "offsets": {"core": -20}
+        });
+        let refusal = step_too_large(&state, -51).expect("refused");
+        assert!(refusal.message.contains("-50 mV"), "{}", refusal.message);
+        assert_eq!(refusal.saved_mv, -20, "the slider goes back to this");
+        assert!(step_too_large(&state, -50).is_none());
+        // Offsets applied directly have no such limit.
+        let direct = json!({"backend": "msr", "core_min_before_reboot": null});
+        assert!(step_too_large(&direct, -150).is_none());
+    }
+
+    #[test]
+    fn a_refusal_stays_in_the_banner() {
+        let banner = bios_banner(false, Some("Not saved."));
+        assert!(banner.starts_with("Not saved."), "{banner}");
+        assert!(banner.contains(i18n::t("uv_bios_desc")));
+        // An earlier change can still be waiting for its reboot.
+        assert!(bios_banner(true, Some("Not saved.")).contains(i18n::t("uv_bios_reboot")));
+        let badge = i18n::t("uv_bios_not_saved_badge");
+        assert_ne!(badge, "uv_bios_not_saved_badge", "missing translation");
+    }
+
+    #[test]
+    fn banner_asks_for_a_reboot_only_when_one_is_needed() {
+        let reboot = i18n::t("uv_bios_reboot");
+        assert_ne!(reboot, "uv_bios_reboot", "missing translation");
+        assert!(bios_banner(true, None).contains(reboot));
+        assert!(!bios_banner(false, None).contains(reboot));
+        assert!(bios_banner(false, None).contains(i18n::t("uv_bios_desc")));
+    }
 }

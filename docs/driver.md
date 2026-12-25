@@ -12,6 +12,7 @@ The [`driver/`](../driver) directory builds two Linux kernel modules via DKMS:
 | `/sys/devices/platform/hp-wmi/gpu_mux_mode` | RW | BIOS GPU MUX selector (`0=hybrid`, `1=discrete`, `2=advanced`, `3=integrated`). Verified against hardware mask before writes. |
 | `/sys/devices/platform/hp-wmi/gpu_mux_supported_modes` | RO | Space-separated list of modes advertised by BIOS `HPWMI_GET_SYSTEM_DESIGN_DATA` (e.g. `hybrid discrete` or `hybrid discrete advanced`). |
 | `/sys/devices/platform/hp-wmi/battery_charge_mode` | RW | Legacy HP WMI `0x2B` (`GBCC`/`SBCC`) charge control (`auto`, `inhibit`, `hold`); unsafe force-discharge/ship commands are rejected. |
+| `/sys/devices/platform/hp-wmi/cpu_core_voltage_offset_mv` | RW (root) | CPU core voltage offset stored by the BIOS, `-200` to `0` mV. Applies from the next boot. Only on allowlisted boards (`8BC2`) whose BIOS reports support. |
 | `/sys/devices/platform/hp-wmi/gpu_tgp` / `gpu_ppab` | RW | GPU Dynamic Boost / Total Graphics Power toggles on supported Victus S / OMEN systems. |
 | `/sys/devices/platform/hp-wmi/chassis_temp` | RO | Firmware WMI `0x23` board surface sensor (with WMBA-abort board guards). |
 | `/sys/devices/platform/hp-wmi/hwmon/hwmon*/fan*_target` | RW | Fan speed targets & live RPM telemetry. |

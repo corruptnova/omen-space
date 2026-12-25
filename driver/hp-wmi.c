@@ -749,6 +749,9 @@ enum hp_wmi_gm_commandtype {
 	HPWMI_CHASSIS_TEMP_QUERY           = 0x23,
 	HPWMI_MACRO_PROFILE_SET            = 0x0F,
 	HPWMI_MACRO_MODE_SET               = 0x17,
+	HPWMI_CPU_UV_SUPPORT_QUERY         = 0x35,
+	HPWMI_CPU_UV_GET_QUERY             = 0x36,
+	HPWMI_CPU_UV_SET_QUERY             = 0x37,
 };
 
 enum hp_wmi_command {
@@ -2208,6 +2211,119 @@ static ssize_t battery_charge_mode_store(struct device *dev,
 
 static DEVICE_ATTR_RW(battery_charge_mode);
 
+/*
+ * cpu_core_voltage_offset_mv — CPU core voltage offset stored by the BIOS.
+ *
+ * These BIOSes lock the overclocking mailbox (MSR 0x150) before the OS starts
+ * and apply their own stored offset first, so this is the only way to change
+ * it. Omen Gaming Hub uses the same requests. The BIOS keeps the value and
+ * applies it on the next and every later boot; too low a value can stop the
+ * machine from booting, so only 0 to HP_UV_MIN_MV is accepted and a positive
+ * offset (overvolt) never is: the BIOS itself is not known to check.
+ *
+ * Request: [0..1] big endian setting ID. Get reply and set request:
+ * [2] sign (0 = negative), [3..4] big endian magnitude in mV.
+ */
+#define HP_UV_ID_CORE_VOLTAGE	3
+#define HP_UV_BUF_SIZE		128
+#define HP_UV_MIN_MV		(-200)
+
+/* Only boards where a stored offset was seen to take effect after a reboot. */
+static const char * const bios_undervolt_boards[] = {
+	"8BC2",		/* Victus 16-r0xxx, i7-13700HX, BIOS F.31 */
+};
+
+static bool hp_wmi_bios_undervolt_supported(void)
+{
+	const char *board_name = dmi_get_system_info(DMI_BOARD_NAME);
+	u8 buf[HP_UV_BUF_SIZE] = {0};
+
+	if (!board_name || match_string(bios_undervolt_boards,
+					ARRAY_SIZE(bios_undervolt_boards),
+					board_name) < 0)
+		return false;
+
+	return !hp_wmi_perform_query(HPWMI_CPU_UV_SUPPORT_QUERY, HPWMI_GM,
+				     buf, 4, sizeof(buf)) && buf[2] == 1;
+}
+
+static int hp_wmi_bios_undervolt_get(int *mv)
+{
+	u8 buf[HP_UV_BUF_SIZE] = {0};
+	int ret;
+
+	buf[1] = HP_UV_ID_CORE_VOLTAGE;
+	ret = hp_wmi_perform_query(HPWMI_CPU_UV_GET_QUERY, HPWMI_GM,
+				   buf, 4, sizeof(buf));
+	if (ret)
+		return ret < 0 ? ret : -EIO;
+
+	*mv = buf[3] << 8 | buf[4];
+	if (!buf[2])
+		*mv = -*mv;
+	return 0;
+}
+
+static ssize_t cpu_core_voltage_offset_mv_show(struct device *dev,
+					       struct device_attribute *attr,
+					       char *buf)
+{
+	int mv, ret;
+
+	ret = hp_wmi_bios_undervolt_get(&mv);
+	if (ret)
+		return ret;
+
+	return sysfs_emit(buf, "%d\n", mv);
+}
+
+static ssize_t cpu_core_voltage_offset_mv_store(struct device *dev,
+						struct device_attribute *attr,
+						const char *buf, size_t count)
+{
+	u8 req[HP_UV_BUF_SIZE] = {0};
+	int mv, stored, ret;
+
+	ret = kstrtoint(buf, 10, &mv);
+	if (ret)
+		return ret;
+	if (mv < HP_UV_MIN_MV || mv > 0)
+		return -ERANGE;
+
+	ret = hp_wmi_bios_undervolt_get(&stored);
+	if (ret)
+		return ret;
+	if (stored == mv)
+		return count;
+
+	/* Omen Gaming Hub waits between the read and the write on this BIOS. */
+	msleep(100);
+
+	req[1] = HP_UV_ID_CORE_VOLTAGE;
+	req[2] = mv < 0 ? 0 : 1;
+	req[3] = -mv >> 8;
+	req[4] = -mv & 0xff;
+	ret = hp_wmi_perform_query(HPWMI_CPU_UV_SET_QUERY, HPWMI_GM,
+				   req, sizeof(req), 4);
+	if (ret)
+		return ret < 0 ? ret : -EIO;
+
+	ret = hp_wmi_bios_undervolt_get(&stored);
+	if (ret)
+		return ret;
+	if (stored != mv)
+		return -EIO;
+
+	pr_info("CPU core voltage offset set to %d mV; applied on the next boot\n",
+		mv);
+	return count;
+}
+
+/* Root only: reading it calls into the BIOS too. */
+static DEVICE_ATTR(cpu_core_voltage_offset_mv, 0600,
+		   cpu_core_voltage_offset_mv_show,
+		   cpu_core_voltage_offset_mv_store);
+
 static ssize_t macro_keys_enable_show(struct device *dev,
 				      struct device_attribute *attr, char *buf)
 {
@@ -2269,6 +2385,7 @@ static struct attribute *hp_wmi_attrs[] = {
 	&dev_attr_gpu_mux_supported_modes.attr,
 	&dev_attr_chassis_temp.attr,
 	&dev_attr_battery_charge_mode.attr,
+	&dev_attr_cpu_core_voltage_offset_mv.attr,
 	&dev_attr_macro_keys_enable.attr,
 	&dev_attr_macro_keys_source.attr,
 	NULL,
@@ -2279,6 +2396,9 @@ static umode_t hp_wmi_attrs_is_visible(struct kobject *kobj,
 {
 	if (attr == &dev_attr_graphics_mode.attr)
 		return hp_wmi_gpu_mode_supported() ? attr->mode : 0;
+
+	if (attr == &dev_attr_cpu_core_voltage_offset_mv.attr)
+		return hp_wmi_bios_undervolt_supported() ? attr->mode : 0;
 
 	if (attr == &dev_attr_gpu_mux_mode.attr ||
 	    attr == &dev_attr_gpu_mux_supported_modes.attr)

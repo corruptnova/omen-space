@@ -1,3 +1,4 @@
+use crate::bios_undervolt::BiosUndervolt;
 use log::{info, warn};
 /// Undervolt service - matches Python intel_undervolt.py feature-for-feature.
 ///
@@ -18,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use zbus::interface;
@@ -137,6 +138,9 @@ pub(crate) struct UndervoltConfig {
     offsets: HashMap<String, i32>,
     tcc_offset: i32,
     pending_confirmation: bool,
+    /// The saved core offset is stored in the BIOS, not written to MSR 0x150.
+    #[serde(default)]
+    core_in_bios: bool,
 }
 
 impl Default for UndervoltConfig {
@@ -149,6 +153,7 @@ impl Default for UndervoltConfig {
             offsets,
             tcc_offset: 0,
             pending_confirmation: false,
+            core_in_bios: false,
         }
     }
 }
@@ -185,7 +190,17 @@ impl UndervoltConfig {
             *mv = 0;
         }
         self.pending_confirmation = false;
+        self.core_in_bios = false;
         Some(was_set)
+    }
+
+    /// Save an offset that was just set. Returns the one it replaces.
+    fn set(&mut self, plane: &str, mv: i32, in_bios: bool) -> i32 {
+        if plane == "core" {
+            self.core_in_bios = in_bios && mv != 0;
+        }
+        self.arm();
+        self.offsets.insert(plane.to_string(), mv).unwrap_or(0)
     }
 
     /// Offsets are applied for this session.
@@ -198,19 +213,19 @@ impl UndervoltConfig {
         std::mem::replace(&mut self.pending_confirmation, false)
     }
 
-    fn load() -> Self {
-        if let Ok(data) = std::fs::read_to_string(CONFIG_PATH) {
+    fn load_from(path: &Path) -> Self {
+        if let Ok(data) = std::fs::read_to_string(path) {
             serde_json::from_str(&data).unwrap_or_default()
         } else {
             Self::default()
         }
     }
-    fn save(&self) {
-        if let Some(dir) = Path::new(CONFIG_PATH).parent() {
+    fn save_to(&self, path: &Path) {
+        if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(CONFIG_PATH, json);
+            let _ = std::fs::write(path, json);
         }
     }
 }
@@ -220,6 +235,15 @@ impl UndervoltConfig {
 #[derive(Clone)]
 pub struct UndervoltService {
     config: Arc<Mutex<UndervoltConfig>>,
+    config_path: PathBuf,
+    /// Core offset kept by the HP BIOS, on laptops that lock MSR 0x150.
+    bios: BiosUndervolt,
+    /// What the BIOS had stored when the daemon started.
+    bios_start_mv: i32,
+    /// This session started without the driver that reaches the offset in the
+    /// BIOS (another kernel, for example). The offset still applies, so it and
+    /// any crash on record are left for a session that can reset it.
+    bios_out_of_reach: Arc<std::sync::atomic::AtomicBool>,
     available: bool,
     is_amd: bool,
     voltage_locked: bool,
@@ -415,36 +439,62 @@ impl UndervoltService {
             Path::new("/dev/cpu/0/msr").exists() || Path::new(INTEL_TCC_SYSFS_PATH).exists()
         };
 
-        let config = UndervoltConfig::load();
+        let svc = Self::with_paths(
+            PathBuf::from(CONFIG_PATH),
+            BiosUndervolt::system(),
+            available,
+            is_amd,
+            voltage_locked,
+        );
+        svc.start().await;
+        Ok(svc)
+    }
 
-        let svc = Self {
-            config: Arc::new(Mutex::new(config)),
+    fn with_paths(
+        config_path: PathBuf,
+        bios: BiosUndervolt,
+        available: bool,
+        is_amd: bool,
+        voltage_locked: bool,
+    ) -> Self {
+        Self {
+            config: Arc::new(Mutex::new(UndervoltConfig::load_from(&config_path))),
+            config_path,
+            bios_start_mv: bios.stored_mv().unwrap_or(0),
+            bios_out_of_reach: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            bios,
             available,
             is_amd,
             voltage_locked,
             trial: Arc::new(Mutex::new(None)),
             bios_locked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        };
+        }
+    }
 
-        if available {
-            svc.check_startup_recovery().await;
-            if svc.apply_all_offsets().await > 0 {
+    /// Recover from a crashed session, or re-apply the saved settings.
+    async fn start(&self) {
+        // Decided once: the installer unloads the driver under a running daemon.
+        if self.config.lock().await.core_in_bios && self.bios.stored_mv().is_none() {
+            warn!("Undervolt: the core offset is in the BIOS, but the hp-wmi driver for it isn't loaded. A crash can't reset it until it is.");
+            self.set_bios_out_of_reach(true);
+        }
+        if self.available || self.bios.stored_mv().is_some() {
+            self.check_startup_recovery().await;
+            let in_bios = self.bios_offset_is_ours().await;
+            if self.apply_all_offsets().await > 0 || in_bios {
                 // Re-arm the crash guard for this session: the offsets are kept
                 // only if it ends with a clean shutdown (`mark_clean_shutdown`).
-                let mut cfg = svc.config.lock().await;
+                let mut cfg = self.config.lock().await;
                 cfg.arm();
-                cfg.save();
+                cfg.core_in_bios = in_bios;
+                cfg.save_to(&self.config_path);
             }
-            svc.restore_saved_tcc_offset().await;
+            self.restore_saved_tcc_offset().await;
+        } else if self.is_amd {
+            warn!("Undervolt: ryzenadj is not installed. AMD tuning unavailable.");
         } else {
-            if is_amd {
-                warn!("Undervolt: ryzenadj is not installed. AMD tuning unavailable.");
-            } else {
-                warn!("Undervolt: /dev/cpu/0/msr not available (is msr module loaded?)");
-            }
+            warn!("Undervolt: /dev/cpu/0/msr not available (is msr module loaded?)");
         }
-
-        Ok(svc)
     }
 
     /// Waking from suspend resets the voltage offsets (MSR 0x150) and the TCC
@@ -464,9 +514,32 @@ impl UndervoltService {
         self.restore_saved_tcc_offset().await;
     }
 
+    fn bios_out_of_reach(&self) -> bool {
+        self.bios_out_of_reach
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn set_bios_out_of_reach(&self, value: bool) {
+        self.bios_out_of_reach
+            .store(value, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether the BIOS is running an offset that was set here, rather than in
+    /// Omen Gaming Hub or another tool.
+    async fn bios_offset_is_ours(&self) -> bool {
+        let saved = self.config.lock().await.offsets.get("core").copied();
+        self.bios
+            .stored_mv()
+            .is_some_and(|mv| mv != 0 && Some(mv) == saved)
+    }
+
     /// Re-apply the saved voltage offsets. Returns how many non-zero offsets
     /// were applied.
     async fn apply_all_offsets(&self) -> usize {
+        if self.bios.stored_mv().is_some() || self.bios_out_of_reach() {
+            // The BIOS applied its own offset and locked MSR 0x150.
+            return 0;
+        }
         if self.voltage_locked {
             info!("Undervolt: CPU voltage control is hardware-locked on this SKU; skipping MSR 0x150 startup restore (#313).");
             return 0;
@@ -534,6 +607,10 @@ impl UndervoltService {
     }
 
     async fn check_startup_recovery(&self) {
+        if self.bios_out_of_reach() {
+            return;
+        }
+        let bios_offset_is_ours = self.bios_offset_is_ours().await;
         let mut cfg = self.config.lock().await;
         let Some(was_set) = cfg.recover_after_unclean_shutdown() else {
             return;
@@ -542,8 +619,19 @@ impl UndervoltService {
             "Undervolt: the last session with voltage offsets did not end with a clean shutdown (crash, freeze or power loss)."
         );
         warn!("Undervolt: TuningStartupRecoveryGuard triggered. Resetting all offsets to 0.");
-        cfg.save();
+        cfg.save_to(&self.config_path);
         drop(cfg);
+        if self.bios.stored_mv().is_some() {
+            // The BIOS keeps its offset through a crash and applies it on every
+            // boot, so it has to be cleared there.
+            if bios_offset_is_ours {
+                match self.bios.store(0).await {
+                    Ok(()) => warn!("Undervolt: BIOS core offset reset to 0 mV; reboot to apply."),
+                    Err(e) => warn!("Undervolt: could not reset the BIOS core offset: {e}"),
+                }
+            }
+            return;
+        }
         // A full crash or power loss resets the CPU anyway, but if only the
         // daemon died the old offsets are still applied in hardware: write 0
         // explicitly so the CPU matches the reset config.
@@ -580,9 +668,12 @@ impl UndervoltService {
             self.revert_planes(&t.revert, "reverted (not confirmed before shutdown)")
                 .await;
         }
+        if self.bios_out_of_reach() {
+            return;
+        }
         let mut cfg = self.config.lock().await;
         if cfg.disarm_on_clean_shutdown() {
-            cfg.save();
+            cfg.save_to(&self.config_path);
             info!("Undervolt: clean shutdown; keeping voltage offsets for the next boot.");
         }
     }
@@ -635,6 +726,28 @@ impl UndervoltService {
             current_cache,
             current_tcc,
         )
+    }
+
+    /// Core offset the CPU is running with (MSR 0x150; readable when locked).
+    fn live_core_mv(&self) -> Option<f64> {
+        if self.is_amd || !self.available {
+            return None;
+        }
+        if !write_msr(pack_offset_read(PLANE_CORE), MSR_VOLTAGE_OFFSETS) {
+            return None;
+        }
+        read_msr(MSR_VOLTAGE_OFFSETS, 0).map(unpack_offset)
+    }
+
+    /// Lowest core offset the BIOS may be given before the next reboot, or
+    /// `None` when offsets don't go through the BIOS.
+    fn lowest_next_bios_mv(&self) -> Option<i32> {
+        let stored = self.bios.stored_mv()?;
+        Some(crate::bios_undervolt::lowest_next_mv(
+            self.live_core_mv(),
+            self.bios_start_mv,
+            stored,
+        ))
     }
 
     fn live_tj_max(&self) -> (i32, Option<i32>, bool) {
@@ -718,18 +831,39 @@ impl UndervoltService {
                 .as_secs()
         });
         let effective_tcc = hw_tcc_offset.unwrap_or(cfg.tcc_offset);
-        let bounds = self.resolve_bounds(
+        let bios_mv = self.bios.stored_mv();
+        let mut offsets = cfg.offsets;
+        if let Some(mv) = bios_mv {
+            // The BIOS is what counts, and it only has a core offset.
+            offsets.values_mut().for_each(|v| *v = 0);
+            offsets.insert("core".to_string(), mv);
+        }
+        let mut bounds = self.resolve_bounds(
             tj_max,
-            cfg.offsets.get("core").copied(),
-            cfg.offsets.get("cache").copied(),
+            offsets.get("core").copied(),
+            offsets.get("cache").copied(),
             Some(effective_tcc),
         );
+        if bios_mv.is_some() {
+            bounds.core_min = bounds.core_min.max(crate::bios_undervolt::MIN_MV);
+        }
+        let backend = match (bios_mv, self.is_amd) {
+            (Some(_), _) => "bios",
+            (None, true) => "ryzenadj",
+            (None, false) => "msr",
+        };
+        let voltage_locked = self.voltage_locked && bios_mv.is_none();
 
         let json = serde_json::json!({
-            "available": self.available,
+            "available": self.available || bios_mv.is_some(),
+            "backend": backend,
+            "reboot_pending": bios_mv.is_some_and(|mv| {
+                crate::bios_undervolt::reboot_pending(self.live_core_mv(), self.bios_start_mv, mv)
+            }),
+            "core_min_before_reboot": self.lowest_next_bios_mv(),
             "is_amd": self.is_amd,
-            "voltage_locked": self.voltage_locked,
-            "offsets": cfg.offsets,
+            "voltage_locked": voltage_locked,
+            "offsets": offsets,
             "core_min": bounds.core_min,
             "core_max": bounds.core_max,
             "core_step": bounds.core_step,
@@ -749,12 +883,16 @@ impl UndervoltService {
             "warning": warning,
             "trial_remaining_s": trial_remaining,
             "trial_secs": TRIAL_SECS,
-            "lock_reason": lock_reason(
-                self.available,
-                self.voltage_locked,
-                kernel_lockdown_mode().as_deref(),
-                self.bios_locked.load(std::sync::atomic::Ordering::Relaxed),
-            ),
+            "lock_reason": if bios_mv.is_some() {
+                None
+            } else {
+                lock_reason(
+                    self.available,
+                    self.voltage_locked,
+                    kernel_lockdown_mode().as_deref(),
+                    self.bios_locked.load(std::sync::atomic::Ordering::Relaxed),
+                )
+            },
         });
         json.to_string()
     }
@@ -836,6 +974,10 @@ impl UndervoltService {
             return "FAIL".to_string();
         };
 
+        if self.bios.stored_mv().is_some() {
+            return self.set_bios_offset(&plane, offset_mv).await;
+        }
+
         if !self.available {
             warn!("SetOffset: MSR or ryzenadj not available");
             return "FAIL".to_string();
@@ -884,11 +1026,11 @@ impl UndervoltService {
         // Persist with pending confirmation (TuningStartupRecoveryGuard)
         let previous = {
             let mut cfg = self.config.lock().await;
-            let previous = cfg.offsets.insert(plane.to_lowercase(), mv).unwrap_or(0);
-            cfg.pending_confirmation = true;
-            cfg.save();
+            let previous = cfg.set(&plane.to_lowercase(), mv, false);
+            cfg.save_to(&self.config_path);
             previous
         };
+        self.set_bios_out_of_reach(false);
         if needs_trial(self.is_amd, previous, mv) {
             self.start_trial(&plane.to_lowercase(), previous).await;
         } else {
@@ -948,7 +1090,7 @@ impl UndervoltService {
                         {
                             let mut cfg = self.config.lock().await;
                             cfg.tcc_offset = val;
-                            cfg.save();
+                            cfg.save_to(&self.config_path);
                         }
                         info!("SetTccOffset (sysfs): {}", val);
                         return "OK".to_string();
@@ -1015,7 +1157,7 @@ impl UndervoltService {
         {
             let mut cfg = self.config.lock().await;
             cfg.tcc_offset = val;
-            cfg.save();
+            cfg.save_to(&self.config_path);
         }
         info!("SetTccOffset: {}", val);
         "OK".to_string()
@@ -1032,6 +1174,40 @@ impl UndervoltService {
 }
 
 impl UndervoltService {
+    /// Store the core offset in the BIOS, for the next and later boots. There
+    /// is no trial window because nothing changes until then; the crash guard
+    /// covers a session that turns out to be unstable.
+    async fn set_bios_offset(&self, plane: &str, offset_mv: i32) -> String {
+        if !plane.eq_ignore_ascii_case("core") {
+            if offset_mv == 0 {
+                return "OK".to_string();
+            }
+            warn!("SetOffset: rejected plane='{plane}': the BIOS only has a core offset");
+            return "FAIL: this BIOS can only change the core voltage offset".to_string();
+        }
+
+        let (tj_max, _, _) = self.live_tj_max();
+        let bounds = self.resolve_bounds(tj_max, None, None, None);
+        let mv = offset_mv
+            .clamp(bounds.core_min, bounds.core_max)
+            .clamp(crate::bios_undervolt::MIN_MV, 0);
+        if let Some(lowest) = self.lowest_next_bios_mv().filter(|&lowest| mv < lowest) {
+            warn!("SetOffset: rejected {mv} mV: no lower than {lowest} mV before a reboot");
+            return format!("FAIL: go no lower than {lowest} mV, then reboot before going further");
+        }
+        if let Err(e) = self.bios.store(mv).await {
+            warn!("SetOffset: {e}");
+            return format!("FAIL: {e}");
+        }
+
+        let mut cfg = self.config.lock().await;
+        cfg.set("core", mv, true);
+        cfg.save_to(&self.config_path);
+        self.set_bios_out_of_reach(false);
+        info!("SetOffset: core offset {mv} mV stored in the BIOS; reboot to apply");
+        "OK".to_string()
+    }
+
     /// Write one plane's offset to the hardware (Intel MSR 0x150 with a
     /// readback check, or AMD Curve Optimizer through ryzenadj).
     fn write_plane(&self, plane: &str, idx: u32, mv: i32) -> Result<(), String> {
@@ -1108,7 +1284,7 @@ impl UndervoltService {
             {
                 let mut cfg = self.config.lock().await;
                 cfg.offsets.insert(plane.clone(), *mv);
-                cfg.save();
+                cfg.save_to(&self.config_path);
             }
             warn!("Undervolt: {plane} offset {outcome}; back to {mv} mV");
             crate::history::record(
@@ -1190,6 +1366,253 @@ mod tests {
             !U::should_restore_tcc(0, Some(3)),
             "0 is the never-set default; keep firmware offset"
         );
+    }
+
+    // ── Core offset through the HP BIOS ──────────────────────────────────────
+
+    /// A laptop whose BIOS has `bios_mv` stored, with a saved config. Only the
+    /// temporary files are touched: the CPU registers are marked unavailable.
+    struct BiosLaptop {
+        dir: std::path::PathBuf,
+        svc: super::UndervoltService,
+    }
+
+    impl BiosLaptop {
+        fn new(name: &str, bios_mv: i32, saved_core: i32, crashed: bool) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("omen-uv-bios-{}-{name}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("bios"), format!("{bios_mv}\n")).unwrap();
+            let mut cfg = super::UndervoltConfig::default();
+            cfg.offsets.insert("core".into(), saved_core);
+            cfg.pending_confirmation = crashed;
+            cfg.save_to(&dir.join("undervolt.json"));
+            let svc = super::UndervoltService::with_paths(
+                dir.join("undervolt.json"),
+                super::BiosUndervolt::at(&dir.join("bios")),
+                false,
+                false,
+                false,
+            );
+            Self { dir, svc }
+        }
+
+        /// Start the daemon again, on a kernel with or without the driver.
+        async fn next_session(&mut self, driver: bool) {
+            self.load_driver(driver);
+            // Without the driver the BIOS still locks the CPU registers.
+            self.svc = super::UndervoltService::with_paths(
+                self.dir.join("undervolt.json"),
+                super::BiosUndervolt::at(&self.dir.join("bios")),
+                !driver,
+                false,
+                !driver,
+            );
+            self.svc.start().await;
+        }
+
+        fn load_driver(&self, loaded: bool) {
+            let (here, gone) = (self.dir.join("bios"), self.dir.join("bios-unreachable"));
+            let _ = if loaded {
+                std::fs::rename(gone, here)
+            } else {
+                std::fs::rename(here, gone)
+            };
+        }
+
+        fn bios_mv(&self) -> i32 {
+            let text = std::fs::read_to_string(self.dir.join("bios")).unwrap();
+            text.trim().parse().unwrap()
+        }
+
+        fn saved(&self) -> super::UndervoltConfig {
+            super::UndervoltConfig::load_from(&self.dir.join("undervolt.json"))
+        }
+
+        async fn state(&self) -> serde_json::Value {
+            serde_json::from_str(&self.svc.get_state().await).unwrap()
+        }
+    }
+
+    impl Drop for BiosLaptop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn bios_core_offset_is_stored_and_guarded_without_a_trial() {
+        let l = BiosLaptop::new("set", -100, 0, false);
+        assert_eq!(l.svc.set_offset_inner("core".into(), -125).await, "OK");
+        assert_eq!(l.bios_mv(), -125);
+        assert_eq!(l.saved().offsets["core"], -125);
+        assert!(l.saved().pending_confirmation, "crash guard armed");
+        // Nothing changes until the reboot, so there is nothing to try out.
+        assert!(l.state().await["trial_remaining_s"].is_null());
+    }
+
+    #[tokio::test]
+    async fn bios_offset_stays_within_the_limits() {
+        let l = BiosLaptop::new("limits", -170, 0, false);
+        assert_eq!(l.svc.set_offset_inner("core".into(), -900).await, "OK");
+        assert!(l.bios_mv() >= crate::bios_undervolt::MIN_MV);
+        assert!(l.bios_mv() < -100);
+        assert_eq!(l.svc.set_offset_inner("core".into(), 50).await, "OK");
+        assert_eq!(l.bios_mv(), 0, "never an overvolt");
+    }
+
+    #[tokio::test]
+    async fn a_large_drop_through_the_bios_needs_a_reboot_in_between() {
+        let l = BiosLaptop::new("step", 0, 0, false);
+        assert_eq!(l.state().await["core_min_before_reboot"], -50);
+        let refused = l.svc.set_offset_inner("core".into(), -51).await;
+        assert!(refused.contains("reboot"), "{refused}");
+        assert_eq!(l.bios_mv(), 0);
+        assert_eq!(l.saved().offsets["core"], 0);
+        assert!(!l.saved().pending_confirmation);
+
+        // Several smaller steps don't get around it.
+        assert_eq!(l.svc.set_offset_inner("core".into(), -50).await, "OK");
+        let refused = l.svc.set_offset_inner("core".into(), -75).await;
+        assert!(refused.starts_with("FAIL"), "{refused}");
+        assert_eq!(l.bios_mv(), -50);
+    }
+
+    #[tokio::test]
+    async fn a_reboot_is_asked_for_even_if_the_cpu_cannot_be_read() {
+        // Kernel lockdown (Secure Boot) blocks the CPU registers.
+        let l = BiosLaptop::new("lockdown", -100, 0, false);
+        assert_eq!(l.state().await["reboot_pending"], false);
+        assert_eq!(l.svc.set_offset_inner("core".into(), -125).await, "OK");
+        assert_eq!(l.state().await["reboot_pending"], true);
+        assert_eq!(l.svc.set_offset_inner("core".into(), -100).await, "OK");
+        assert_eq!(l.state().await["reboot_pending"], false);
+    }
+
+    #[tokio::test]
+    async fn a_large_offset_set_elsewhere_can_still_be_guarded() {
+        // Set in Omen Gaming Hub since this session started.
+        let l = BiosLaptop::new("adopt", 0, 0, false);
+        std::fs::write(l.dir.join("bios"), "-137\n").unwrap();
+        assert_eq!(l.svc.set_offset_inner("core".into(), -137).await, "OK");
+        assert!(l.saved().pending_confirmation);
+    }
+
+    #[tokio::test]
+    async fn only_the_core_offset_goes_through_the_bios() {
+        let l = BiosLaptop::new("cache", -100, 0, false);
+        let refused = l.svc.set_offset_inner("cache".into(), -50).await;
+        assert!(refused.starts_with("FAIL"), "{refused}");
+        // The app always sends both sliders; an untouched one is not an error.
+        assert_eq!(l.svc.set_offset_inner("cache".into(), 0).await, "OK");
+        assert_eq!(l.bios_mv(), -100);
+    }
+
+    #[tokio::test]
+    async fn state_shows_what_the_bios_has_not_what_was_saved() {
+        let l = BiosLaptop::new("state", -125, -130, false);
+        let state = l.state().await;
+        assert_eq!(state["backend"], "bios");
+        assert_eq!(state["available"], true);
+        assert_eq!(state["offsets"]["core"], -125);
+        assert_eq!(state["voltage_locked"], false);
+        assert!(state["lock_reason"].is_null());
+        assert_eq!(state["core_max"], 0);
+        assert!(state["core_min"].as_i64().unwrap() >= crate::bios_undervolt::MIN_MV.into());
+    }
+
+    #[tokio::test]
+    async fn bios_offset_is_reset_after_a_crash() {
+        let l = BiosLaptop::new("crash", -150, -150, true);
+        l.svc.start().await;
+        assert_eq!(l.bios_mv(), 0);
+        assert_eq!(l.saved().offsets["core"], 0);
+    }
+
+    #[tokio::test]
+    async fn a_crash_is_handled_once_the_driver_is_back() {
+        let mut l = BiosLaptop::new("crash-nodriver", -150, -150, false);
+        l.next_session(true).await;
+        // Crash, then a clean session on a kernel without the driver.
+        l.next_session(false).await;
+        l.svc.mark_clean_shutdown().await;
+        assert_eq!(l.saved().offsets["core"], -150);
+        assert!(l.saved().pending_confirmation, "crash not forgotten");
+
+        l.next_session(true).await;
+        assert_eq!(l.bios_mv(), 0);
+        assert_eq!(l.saved().offsets["core"], 0);
+    }
+
+    #[tokio::test]
+    async fn a_session_without_the_driver_is_not_a_crash() {
+        let mut l = BiosLaptop::new("nodriver", -150, -150, false);
+        l.next_session(true).await;
+        l.svc.mark_clean_shutdown().await;
+        l.next_session(false).await;
+        l.svc.mark_clean_shutdown().await;
+        l.next_session(true).await;
+        assert_eq!(l.bios_mv(), -150);
+        assert!(l.saved().pending_confirmation, "guarded again");
+    }
+
+    #[tokio::test]
+    async fn reinstalling_the_driver_is_not_a_crash() {
+        // The installer unloads it while the daemon is still running.
+        let mut l = BiosLaptop::new("reinstall", -150, -150, false);
+        l.next_session(true).await;
+        l.load_driver(false);
+        l.svc.mark_clean_shutdown().await;
+        l.next_session(true).await;
+        assert_eq!(l.bios_mv(), -150);
+        assert_eq!(l.saved().offsets["core"], -150);
+    }
+
+    #[test]
+    fn saved_offsets_remember_whether_the_core_one_is_in_the_bios() {
+        let mut c = super::UndervoltConfig::default();
+        c.set("core", -100, true);
+        assert!(c.core_in_bios && c.pending_confirmation);
+        c.set("cache", -50, false);
+        assert!(c.core_in_bios, "only the core offset counts");
+        assert_eq!(c.set("core", -80, false), -100);
+        assert!(!c.core_in_bios, "now in the CPU register");
+        c.set("core", 0, true);
+        assert!(!c.core_in_bios, "nothing left in the BIOS");
+        // Saved by a version that didn't record it.
+        let old = r#"{"offsets":{"core":-137},"tcc_offset":0,"pending_confirmation":true}"#;
+        let old: super::UndervoltConfig = serde_json::from_str(old).unwrap();
+        assert_eq!((old.offsets["core"], old.core_in_bios), (-137, false));
+    }
+
+    #[tokio::test]
+    async fn a_crash_does_not_touch_an_offset_set_elsewhere() {
+        // Omen Gaming Hub changed it since: not ours to reset.
+        let l = BiosLaptop::new("foreign", -125, -130, true);
+        l.svc.start().await;
+        assert_eq!(l.bios_mv(), -125);
+    }
+
+    #[tokio::test]
+    async fn starting_up_rearms_the_guard_only_for_our_offset() {
+        let ours = BiosLaptop::new("ours", -125, -125, false);
+        ours.svc.start().await;
+        assert_eq!(ours.bios_mv(), -125);
+        assert!(ours.saved().pending_confirmation);
+
+        let foreign = BiosLaptop::new("notours", -125, -130, false);
+        foreign.svc.start().await;
+        assert_eq!(foreign.bios_mv(), -125);
+        assert!(!foreign.saved().pending_confirmation);
+    }
+
+    #[tokio::test]
+    async fn without_bios_support_nothing_changes() {
+        let l = BiosLaptop::new("none", 0, 0, false);
+        std::fs::remove_file(l.dir.join("bios")).unwrap();
+        assert_eq!(l.svc.set_offset_inner("core".into(), -50).await, "FAIL");
+        assert_eq!(l.state().await["backend"], "msr");
+        assert!(l.state().await["core_min_before_reboot"].is_null());
     }
 
     use super::is_cpu_voltage_locked;

@@ -4,6 +4,7 @@ mod authz;
 mod auto_updater;
 mod battery_limit;
 mod bios_checker;
+mod bios_undervolt;
 mod capabilities;
 mod config;
 mod conflict_detector;
