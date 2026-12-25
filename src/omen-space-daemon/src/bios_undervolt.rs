@@ -15,6 +15,9 @@ const SYSFS_PATH: &str = "/sys/devices/platform/hp-wmi/cpu_core_voltage_offset_m
 /// Lowest offset accepted (mV); the driver enforces the same limit.
 pub(crate) const MIN_MV: i32 = -200;
 
+/// How far (mV) one reboot may lower the offset.
+const MAX_STEP_MV: i32 = 50;
+
 #[derive(Clone, Debug)]
 pub(crate) struct BiosUndervolt {
     path: PathBuf,
@@ -62,9 +65,24 @@ impl BiosUndervolt {
     }
 }
 
-/// Whether the stored offset is not the one the CPU is running with.
-pub(crate) fn reboot_pending(stored_mv: i32, live_mv: Option<f64>) -> bool {
-    live_mv.is_some_and(|live| (live - f64::from(stored_mv)).abs() > 1.0)
+/// Lowest offset (mV) that may be stored before the next reboot.
+///
+/// The crash guard can't see a crash before the daemon starts, so each boot may
+/// only go `MAX_STEP_MV` below the offset the CPU is known to run with.
+/// `start_mv`, stored when the daemon started, stands in if that can't be read.
+/// An offset that is already stored may be kept, whoever set it.
+pub(crate) fn lowest_next_mv(running_mv: Option<f64>, start_mv: i32, stored_mv: i32) -> i32 {
+    let running = running_mv.map_or(start_mv, |mv| mv.round() as i32);
+    (running - MAX_STEP_MV).min(stored_mv).max(MIN_MV)
+}
+
+/// Whether the stored offset is not the one the CPU is running with. `start_mv`
+/// stands in for that one if it can't be read, as in `lowest_next_mv`.
+pub(crate) fn reboot_pending(running_mv: Option<f64>, start_mv: i32, stored_mv: i32) -> bool {
+    match running_mv {
+        Some(running) => (running - f64::from(stored_mv)).abs() > 1.0,
+        None => start_mv != stored_mv,
+    }
 }
 
 #[cfg(test)]
@@ -149,12 +167,42 @@ mod tests {
     }
 
     #[test]
+    fn next_offset_is_at_most_one_step_below_the_running_one() {
+        assert_eq!(lowest_next_mv(Some(0.0), 0, 0), -50);
+        assert_eq!(lowest_next_mv(Some(-100.0), -100, -100), -150);
+        // The register counts in 1/1.024 mV: -50 reads back as -49.8.
+        assert_eq!(lowest_next_mv(Some(-49.8046875), -50, -50), -100);
+        assert_eq!(lowest_next_mv(Some(-180.0), -180, -180), MIN_MV);
+    }
+
+    #[test]
+    fn storing_steps_without_a_reboot_does_not_lower_the_limit() {
+        assert_eq!(lowest_next_mv(Some(0.0), 0, -50), -50);
+        // Raising the stored offset doesn't either.
+        assert_eq!(lowest_next_mv(Some(-100.0), -100, 0), -150);
+    }
+
+    #[test]
+    fn an_offset_already_stored_by_another_tool_may_be_kept() {
+        assert_eq!(lowest_next_mv(Some(0.0), 0, -137), -137);
+    }
+
+    #[test]
+    fn the_offset_from_the_start_counts_when_the_cpu_cannot_be_read() {
+        assert_eq!(lowest_next_mv(None, -30, -80), -80);
+        assert_eq!(lowest_next_mv(None, -30, -30), -80);
+    }
+
+    #[test]
     fn reboot_is_pending_until_the_cpu_runs_the_stored_offset() {
-        assert!(reboot_pending(-125, Some(-129.8828125)));
-        assert!(!reboot_pending(-125, Some(-125.0)));
+        assert!(reboot_pending(Some(-129.8828125), -130, -125));
+        assert!(!reboot_pending(Some(-125.0), -125, -125));
         // The register counts in 1/1.024 mV, so -130 reads back as -129.88.
-        assert!(!reboot_pending(-130, Some(-129.8828125)));
-        assert!(reboot_pending(0, Some(-129.8828125)));
-        assert!(!reboot_pending(-125, None), "live value unknown");
+        assert!(!reboot_pending(Some(-129.8828125), -130, -130));
+        assert!(reboot_pending(Some(-129.8828125), -130, 0));
+        // What the CPU runs with counts, not when the daemon started.
+        assert!(reboot_pending(Some(-129.8828125), -125, -125));
+        assert!(reboot_pending(None, -130, -125));
+        assert!(!reboot_pending(None, -125, -125));
     }
 }

@@ -1071,6 +1071,7 @@ pub fn build_tuning_page() -> gtk::Box {
         .build();
 
     let core_val_c = core_val.clone();
+    let core_s_apply = core_scale.clone();
     let pl1_s_apply = pl1_scale.clone();
     let pl2_s_apply = pl2_scale.clone();
     let cache_s_apply = cache_scale.clone();
@@ -1105,10 +1106,28 @@ pub fn build_tuning_page() -> gtk::Box {
             let wt = warn_title_apply.clone();
             let wd = warn_desc_apply.clone();
             let bd = badge_apply.clone();
+            let core_s = core_s_apply.clone();
             let bios_managed = bios_managed_apply.get();
             let root = btn.root();
             let (prev_core, prev_cache) = (*loaded_c.borrow(), *loaded_ca.borrow());
             glib::spawn_future_local(async move {
+                if bios_managed {
+                    // Say so before asking for the administrator password.
+                    let state = crate::daemon_client::get_undervolt_state_async()
+                        .await
+                        .ok()
+                        .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
+                        .unwrap_or_default();
+                    if let Some(refusal) = step_too_large(&state, core_mv) {
+                        // Left where it was, the slider would look accepted.
+                        core_s.set_value(f64::from(refusal.saved_mv));
+                        *loaded_c.borrow_mut() = refusal.saved_mv;
+                        let waiting = bios_reboot_pending(&state).unwrap_or(false);
+                        show_bios_status(&wt, &wd, &bd, waiting, Some(&refusal.message));
+                        crate::undervolt_trial::toast(root.as_ref(), &refusal.message);
+                        return;
+                    }
+                }
                 let r1 = crate::daemon_client::set_offset_async("core".to_string(), core_mv).await;
                 let r2 =
                     crate::daemon_client::set_offset_async("cache".to_string(), cache_mv).await;
@@ -1130,7 +1149,7 @@ pub fn build_tuning_page() -> gtk::Box {
                             .and_then(|json| serde_json::from_str(&json).ok())
                             .and_then(|state| bios_reboot_pending(&state))
                             .unwrap_or(true);
-                        show_bios_status(&wt, &wd, &bd, waiting);
+                        show_bios_status(&wt, &wd, &bd, waiting, None);
                         if waiting {
                             crate::undervolt_trial::toast(root.as_ref(), i18n::t("uv_bios_reboot"));
                         }
@@ -1293,7 +1312,13 @@ pub fn build_tuning_page() -> gtk::Box {
                 }
 
                 if let Some(waiting) = bios_waiting {
-                    show_bios_status(&warn_title_clone, &warn_desc_clone, &badge_load, waiting);
+                    show_bios_status(
+                        &warn_title_clone,
+                        &warn_desc_clone,
+                        &badge_load,
+                        waiting,
+                        None,
+                    );
                     cache_row_clone.set_visible(false);
                     core_row_clone.set_subtitle(&format!(
                         "{} ({} mV – {} mV)",
@@ -1537,14 +1562,32 @@ fn sends_offsets(locked: bool, bios_managed: bool, core_mv: i32, changed: bool) 
     !locked && (changed || (bios_managed && core_mv != 0))
 }
 
-/// Banner text while the BIOS manages the offset.
-fn bios_banner(reboot_pending: bool) -> String {
-    let desc = i18n::t("uv_bios_desc");
-    if reboot_pending {
-        format!("{} {desc}", i18n::t("uv_bios_reboot"))
-    } else {
-        desc.to_string()
-    }
+/// An offset the daemon would not store for now.
+struct Refusal {
+    message: String,
+    /// The offset that stays stored instead.
+    saved_mv: i32,
+}
+
+/// Why the daemon would refuse this offset for now, if it would.
+fn step_too_large(state: &serde_json::Value, core_mv: i32) -> Option<Refusal> {
+    let lowest = state.get("core_min_before_reboot")?.as_i64()?;
+    let saved = state.get("offsets")?.get("core")?.as_i64()?;
+    (i64::from(core_mv) < lowest).then(|| Refusal {
+        message: i18n::t("uv_bios_step").replace("{}", &lowest.to_string()),
+        saved_mv: saved as i32,
+    })
+}
+
+/// Banner text while the BIOS manages the offset. `refused` says why the last
+/// Apply saved nothing.
+fn bios_banner(reboot_pending: bool, refused: Option<&str>) -> String {
+    let reboot = reboot_pending.then(|| i18n::t("uv_bios_reboot"));
+    [refused, reboot, Some(i18n::t("uv_bios_desc"))]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn show_bios_status(
@@ -1552,10 +1595,14 @@ fn show_bios_status(
     desc: &gtk::Label,
     badge: &gtk::Label,
     reboot_pending: bool,
+    refused: Option<&str>,
 ) {
     title.set_label(i18n::t("uv_bios_title"));
-    desc.set_label(&bios_banner(reboot_pending));
-    if reboot_pending {
+    desc.set_label(&bios_banner(reboot_pending, refused));
+    if refused.is_some() {
+        badge.set_label(i18n::t("uv_bios_not_saved_badge"));
+        badge.set_css_classes(&["badge-warn"]);
+    } else if reboot_pending {
         badge.set_label(i18n::t("uv_bios_reboot_badge"));
         badge.set_css_classes(&["badge-warn"]);
     } else {
@@ -1597,11 +1644,41 @@ mod tests {
     }
 
     #[test]
+    fn too_large_a_step_names_the_lowest_offset_for_now() {
+        assert_ne!(
+            i18n::t("uv_bios_step"),
+            "uv_bios_step",
+            "missing translation"
+        );
+        let state = json!({
+            "backend": "bios", "core_min_before_reboot": -50, "offsets": {"core": -20}
+        });
+        let refusal = step_too_large(&state, -51).expect("refused");
+        assert!(refusal.message.contains("-50 mV"), "{}", refusal.message);
+        assert_eq!(refusal.saved_mv, -20, "the slider goes back to this");
+        assert!(step_too_large(&state, -50).is_none());
+        // Offsets applied directly have no such limit.
+        let direct = json!({"backend": "msr", "core_min_before_reboot": null});
+        assert!(step_too_large(&direct, -150).is_none());
+    }
+
+    #[test]
+    fn a_refusal_stays_in_the_banner() {
+        let banner = bios_banner(false, Some("Not saved."));
+        assert!(banner.starts_with("Not saved."), "{banner}");
+        assert!(banner.contains(i18n::t("uv_bios_desc")));
+        // An earlier change can still be waiting for its reboot.
+        assert!(bios_banner(true, Some("Not saved.")).contains(i18n::t("uv_bios_reboot")));
+        let badge = i18n::t("uv_bios_not_saved_badge");
+        assert_ne!(badge, "uv_bios_not_saved_badge", "missing translation");
+    }
+
+    #[test]
     fn banner_asks_for_a_reboot_only_when_one_is_needed() {
         let reboot = i18n::t("uv_bios_reboot");
         assert_ne!(reboot, "uv_bios_reboot", "missing translation");
-        assert!(bios_banner(true).contains(reboot));
-        assert!(!bios_banner(false).contains(reboot));
-        assert!(bios_banner(false).contains(i18n::t("uv_bios_desc")));
+        assert!(bios_banner(true, None).contains(reboot));
+        assert!(!bios_banner(false, None).contains(reboot));
+        assert!(bios_banner(false, None).contains(i18n::t("uv_bios_desc")));
     }
 }
