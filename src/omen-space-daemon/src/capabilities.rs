@@ -218,6 +218,13 @@ fn get_known_model(board_id: &str) -> Option<ModelCapabilities> {
         .cloned()
 }
 
+/// Return true only when `board_id` matches a known `boards.json` entry that
+/// explicitly declares `has_mux_switch: false`. Unknown boards return false so
+/// laptops not yet listed in `boards.json` keep sysfs-based MUX detection (#564).
+pub fn is_mux_switch_disabled_for_board(board_id: &str) -> bool {
+    get_known_model(board_id).is_some_and(|m| !m.has_mux_switch)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,6 +259,14 @@ mod tests {
         assert!(cap.supports_performance_modes);
         assert!(LinuxCapabilityClassifier::is_board_verified("8EDF"));
         assert!(LinuxCapabilityClassifier::is_board_verified("8D42"));
+    }
+
+    #[test]
+    fn test_mux_switch_disabled_for_known_boards_only() {
+        assert!(is_mux_switch_disabled_for_board("8BD4"));
+        assert!(is_mux_switch_disabled_for_board("8bd4"));
+        assert!(!is_mux_switch_disabled_for_board("8F1D"));
+        assert!(!is_mux_switch_disabled_for_board("UNKNOWN-BOARD"));
     }
 }
 

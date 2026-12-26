@@ -302,6 +302,8 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("restart_now", "Riavvia ora"),
     ("mux_not_available_title", "Nessun selettore grafico hardware (MUX)"),
     ("mux_not_available_desc", "Questo computer non ha un selettore hardware della scheda grafica. Su Linux il passaggio tra le due schede avviene con PRIME Render Offload."),
+    ("mux_board_locked_title", "Cambio MUX bloccato su questo modello"),
+    ("mux_board_locked_desc", "Questo modello è contrassegnato come privo di selettore grafico hardware (MUX). Le schede di modalità sono disattivate per evitare problemi allo schermo; su Linux la grafica ibrida usa PRIME Render Offload. Se il tuo portatile ha davvero un selettore hardware, apri una segnalazione."),
     ("mux_mode_unsupported", "Il BIOS del tuo computer non supporta questa modalità grafica."),
     ("mux_hardware_group", "Hardware e schermi"),
     ("mux_displays_row", "Uscite video collegate"),
