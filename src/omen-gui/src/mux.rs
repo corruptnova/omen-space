@@ -418,6 +418,7 @@ pub fn build_page() -> gtk::Box {
 
     let updating_ui = std::rc::Rc::new(std::cell::Cell::new(false));
     let boot_fw_mode = std::rc::Rc::new(std::cell::RefCell::new(initial_fw_mode));
+    let board_mux_locked = std::rc::Rc::new(std::cell::Cell::new(false));
 
     let wire_mux_toggle = |btn: &gtk::ToggleButton,
                            mode_key: &'static str,
@@ -428,6 +429,7 @@ pub fn build_page() -> gtk::Box {
         let badge = fw_mode_badge.clone();
         let upd = updating_ui.clone();
         let boot_m = boot_fw_mode.clone();
+        let locked_flag = board_mux_locked.clone();
         let bh = btn_hybrid.clone();
         let bd = btn_discrete.clone();
         let ba = btn_advanced.clone();
@@ -440,6 +442,7 @@ pub fn build_page() -> gtk::Box {
             let badge = badge.clone();
             let upd = upd.clone();
             let boot_m = boot_m.clone();
+            let locked_flag = locked_flag.clone();
             let bh = bh.clone();
             let bd = bd.clone();
             let ba = ba.clone();
@@ -451,6 +454,9 @@ pub fn build_page() -> gtk::Box {
                     w_c.set_visible(pending);
                     badge.set_label(if pending { pending_lbl } else { confirmed_lbl });
                     badge.set_css_classes(&[if pending { "badge-warn" } else { css_class }]);
+                    if locked_flag.get() && mode_key == "hybrid" {
+                        bh.set_sensitive(false);
+                    }
                 } else {
                     let unsupported = res.as_deref().is_ok_and(|s| s.contains("UNSUPPORTED_MODE"));
                     let prev = boot_m.borrow().clone();
@@ -525,6 +531,7 @@ pub fn build_page() -> gtk::Box {
     let prime_cmd_load = prime_cmd.clone();
     let upd_load = updating_ui.clone();
     let boot_m_load = boot_fw_mode.clone();
+    let locked_load = board_mux_locked.clone();
 
     glib::spawn_future_local(async move {
         if let Ok(json) = crate::daemon_client::get_gpu_info_async().await {
@@ -564,8 +571,33 @@ pub fn build_page() -> gtk::Box {
 
                 let locked = should_lock_mux_controls(available, board_mux_supported, &supported);
                 let has_sysfs_modes = available && !supported.is_empty();
+                locked_load.set(has_sysfs_modes && !board_mux_supported);
                 modes_box_load.set_visible(has_sysfs_modes);
-                modes_box_load.set_sensitive(!locked);
+                modes_box_load.set_sensitive(has_sysfs_modes);
+                bh_load.set_sensitive(mux_card_sensitive(
+                    has_sysfs_modes,
+                    board_mux_supported,
+                    "hybrid",
+                    effective_sel,
+                ));
+                bd_load.set_sensitive(mux_card_sensitive(
+                    has_sysfs_modes,
+                    board_mux_supported,
+                    "discrete",
+                    effective_sel,
+                ));
+                ba_load.set_sensitive(mux_card_sensitive(
+                    has_sysfs_modes,
+                    board_mux_supported,
+                    "advanced",
+                    effective_sel,
+                ));
+                bi_load.set_sensitive(mux_card_sensitive(
+                    has_sysfs_modes,
+                    board_mux_supported,
+                    "integrated",
+                    effective_sel,
+                ));
                 no_mux_load.set_visible(locked);
                 if has_sysfs_modes && !board_mux_supported {
                     no_mux_icon_load.set_icon_name(Some("os-warning-symbolic"));
@@ -766,9 +798,25 @@ fn should_lock_mux_controls(
     !available || !board_mux_supported || supported_modes.is_empty()
 }
 
+fn mux_card_sensitive(
+    available: bool,
+    board_mux_supported: bool,
+    card_mode: &str,
+    effective_sel: &str,
+) -> bool {
+    if !available {
+        return false;
+    }
+    if board_mux_supported {
+        return true;
+    }
+    // On locked boards, keep Hybrid enabled only when recovering from another mode.
+    card_mode == "hybrid" && effective_sel != "hybrid"
+}
+
 #[cfg(test)]
 mod tests {
-    use super::should_lock_mux_controls;
+    use super::{mux_card_sensitive, should_lock_mux_controls};
 
     #[test]
     fn lock_mux_controls_when_board_has_no_mux_switch() {
@@ -777,5 +825,15 @@ mod tests {
         assert!(should_lock_mux_controls(false, true, &modes));
         assert!(should_lock_mux_controls(true, true, &[]));
         assert!(!should_lock_mux_controls(true, true, &modes));
+    }
+
+    #[test]
+    fn locked_board_keeps_hybrid_enabled_for_recovery() {
+        assert!(!mux_card_sensitive(true, false, "hybrid", "hybrid"));
+        assert!(!mux_card_sensitive(true, false, "discrete", "hybrid"));
+        assert!(mux_card_sensitive(true, false, "hybrid", "discrete"));
+        assert!(!mux_card_sensitive(true, false, "discrete", "discrete"));
+        assert!(!mux_card_sensitive(false, true, "hybrid", "discrete"));
+        assert!(mux_card_sensitive(true, true, "discrete", "hybrid"));
     }
 }

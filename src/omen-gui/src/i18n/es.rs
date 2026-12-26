@@ -302,7 +302,7 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("mux_not_available_title", "No se detectó interruptor MUX por hardware"),
     ("mux_not_available_desc", "Este equipo no expone un interruptor MUX de BIOS. En Linux el cambio gráfico híbrido usa PRIME Render Offload."),
     ("mux_board_locked_title", "Cambio MUX bloqueado en este modelo"),
-    ("mux_board_locked_desc", "Este modelo está marcado como sin soporte para interruptor MUX por hardware. Las tarjetas de modo están desactivadas para evitar problemas de pantalla; en Linux los gráficos híbridos usan PRIME Render Offload."),
+    ("mux_board_locked_desc", "Este modelo está marcado como sin soporte para interruptor MUX por hardware. Las tarjetas de modo están desactivadas para evitar problemas de pantalla; en Linux los gráficos híbridos usan PRIME Render Offload. Si tu equipo sí tiene interruptor MUX por hardware, abre un issue."),
     ("mux_mode_unsupported", "Este modo GPU MUX no es compatible con la BIOS de tu equipo."),
     ("mux_hardware_group", "Hardware &amp; Pantalla"),
     ("mux_displays_row", "Salidas de pantalla conectadas"),

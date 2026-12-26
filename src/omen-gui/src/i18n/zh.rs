@@ -302,7 +302,7 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("mux_not_available_title", "未检测到硬件 MUX 切换开关"),
     ("mux_not_available_desc", "此设备未提供硬件 BIOS MUX 切换开关。Linux 下的混合显卡切换将通过 PRIME 渲染卸载（Render Offload）实现。"),
     ("mux_board_locked_title", "此机型已锁定 MUX 切换"),
-    ("mux_board_locked_desc", "此笔记本机型被标记为不支持硬件 MUX 切换开关。为避免显示异常，模式卡片已禁用；Linux 下的混合显卡切换通过 PRIME 渲染卸载实现。"),
+    ("mux_board_locked_desc", "此笔记本机型被标记为不支持硬件 MUX 切换开关。为避免显示异常，模式卡片已禁用；Linux 下的混合显卡切换通过 PRIME 渲染卸载实现。如果您的设备确实带有硬件 MUX 开关，请提交 issue 反馈。"),
     ("mux_mode_unsupported", "当前设备的 BIOS 不支持此显卡 MUX 模式。"),
     ("mux_hardware_group", "硬件与显示"),
     ("mux_displays_row", "已连接的显示输出"),
