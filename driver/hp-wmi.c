@@ -645,6 +645,11 @@ static const struct dmi_system_id victus_s_thermal_profile_boards[] __initconst 
 		.matches    = {DMI_MATCH(DMI_BOARD_NAME, "8F1C")},
 		.driver_data = (void *)&omen_v1_legacy_thermal_params,
 	},
+	{
+		/* 8F1D: HyperX OMEN Gaming Laptop 16-am2xxx, same model as 8F1C (#578) */
+		.matches    = {DMI_MATCH(DMI_BOARD_NAME, "8F1D")},
+		.driver_data = (void *)&omen_v1_legacy_thermal_params,
+	},
 	{},
 };
 
@@ -3353,6 +3358,8 @@ static int victus_s_set_cpu_pl1_pl2(u8 pl1, u8 pl2)
  * firmware, WMI 0x29 with HP_POWER_LIMIT_DEFAULT (0x00) is interpreted literally
  * as 0W rather than "restore defaults", locking CPU PL1/PL2 to 0 and clamping
  * clocks to 400 MHz (#415, #435).
+ * 8F1D is untested; it is skipped because the other HyperX boards reported to
+ * us do this (#578).
  */
 static int pl_default_probe_count;
 
@@ -3366,6 +3373,7 @@ static bool hp_wmi_skip_pl_default_actualization(void)
 	       dmi_match(DMI_BOARD_NAME, "8EEC") ||
 	       dmi_match(DMI_BOARD_NAME, "8EDF") ||
 	       dmi_match(DMI_BOARD_NAME, "8EEF") ||
+	       dmi_match(DMI_BOARD_NAME, "8F1D") ||
 	       dmi_match(DMI_BOARD_NAME, "8F21");
 }
 

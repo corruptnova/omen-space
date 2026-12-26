@@ -129,6 +129,31 @@ pub fn resolve_supported_modes(
     modes
 }
 
+/// Return whether `board_id` should allow MUX switching.
+/// Known boards marked `has_mux_switch: false` in `boards.json` are locked when
+/// sysfs is missing or only reports the legacy `hybrid discrete` fallback. If
+/// `gpu_mux_supported_modes` explicitly reports `advanced` or `integrated`, it
+/// came from the BIOS rather than the driver fallback, so switching stays open (#564).
+pub fn is_board_mux_supported(board_id: &str, sysfs_supported_raw: Option<&str>) -> bool {
+    if !crate::capabilities::is_mux_switch_disabled_for_board(board_id) {
+        return true;
+    }
+    sysfs_supported_raw
+        .map(parse_supported_modes_str)
+        .is_some_and(|modes| modes.iter().any(|m| m == "advanced" || m == "integrated"))
+}
+
+/// Return whether `mode` may be written via `SetGpuMode`.
+/// Boards locked via `is_board_mux_supported` stay locked to `hybrid` (allowing
+/// recovery if somehow stuck in another mode) even when a legacy `hp-wmi`
+/// fallback advertises `hybrid discrete` (#564).
+pub fn is_mux_mode_allowed(board_mux_supported: bool, mode: &str, supported: &[String]) -> bool {
+    if !board_mux_supported && mode != "hybrid" {
+        return false;
+    }
+    supported.iter().any(|m| m == mode)
+}
+
 /// Determine whether a reboot is currently needed for a GPU MUX switch.
 pub fn compute_reboot_pending(
     boot_mode: Option<&str>,
@@ -359,6 +384,14 @@ impl MuxService {
         Self::detect_routing_mode(&topo).await
     }
 
+    async fn read_board_id() -> String {
+        tokio::fs::read_to_string("/sys/class/dmi/id/board_name")
+            .await
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    }
+
     /// Detect supported BIOS MUX modes using sysfs (`gpu_mux_supported_modes`) first,
     /// falling back to `boards.json` capabilities.
     async fn detect_supported_modes(current_fw_mode: Option<&str>) -> Vec<String> {
@@ -376,11 +409,7 @@ impl MuxService {
         {
             false
         } else {
-            let board_id = tokio::fs::read_to_string("/sys/class/dmi/id/board_name")
-                .await
-                .unwrap_or_default()
-                .trim()
-                .to_string();
+            let board_id = Self::read_board_id().await;
             let product_name = tokio::fs::read_to_string("/sys/class/dmi/id/product_name")
                 .await
                 .unwrap_or_default()
@@ -484,6 +513,11 @@ impl MuxService {
         let fw_mode = Self::read_firmware_mux_mode().await;
         let mode = fw_mode.clone().unwrap_or_else(|| routing_mode.clone());
         let supported_modes = Self::detect_supported_modes(fw_mode.as_deref()).await;
+        let sysfs_raw = tokio::fs::read_to_string(HP_WMI_SUPPORTED_MODES_PATH)
+            .await
+            .ok();
+        let board_id = Self::read_board_id().await;
+        let board_mux_supported = is_board_mux_supported(&board_id, sysfs_raw.as_deref());
         let supports_advanced_optimus = supported_modes.iter().any(|m| m == "advanced");
         let supports_integrated = supported_modes.iter().any(|m| m == "integrated");
         let reboot_pending = compute_reboot_pending(
@@ -498,6 +532,7 @@ impl MuxService {
 
         let json = serde_json::json!({
             "available": available,
+            "board_mux_supported": board_mux_supported,
             "backend": backend,
             "available_backends": available_backends,
             "forced_backend": forced_backend,
@@ -561,7 +596,22 @@ impl MuxService {
 
         let current_fw = Self::read_firmware_mux_mode().await;
         let supported = Self::detect_supported_modes(current_fw.as_deref()).await;
-        if !supported.iter().any(|m| m == &mode) {
+        let sysfs_raw = tokio::fs::read_to_string(HP_WMI_SUPPORTED_MODES_PATH)
+            .await
+            .ok();
+        let board_id = Self::read_board_id().await;
+        let board_mux_supported = is_board_mux_supported(&board_id, sysfs_raw.as_deref());
+        if !is_mux_mode_allowed(board_mux_supported, &mode, &supported) {
+            if !board_mux_supported && mode != "hybrid" {
+                warn!(
+                    "SetGpuMode: '{}' rejected because board '{}' is marked has_mux_switch=false (#564)",
+                    mode, board_id
+                );
+                return format!(
+                    "Error: UNSUPPORTED_MODE (hardware MUX switching is disabled for board {}; only hybrid mode is allowed)",
+                    board_id
+                );
+            }
             warn!(
                 "SetGpuMode: '{}' rejected (supported on this device: {:?})",
                 mode, supported
@@ -786,5 +836,36 @@ mod tests {
         assert!(!is_drm_connector_device_suspended(&conn).await);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mux_mode_guard_locks_unsupported_boards_to_hybrid() {
+        let legacy_modes = vec!["hybrid".to_string(), "discrete".to_string()];
+        assert!(is_mux_mode_allowed(false, "hybrid", &legacy_modes));
+        assert!(!is_mux_mode_allowed(false, "discrete", &legacy_modes));
+        assert!(!is_mux_mode_allowed(false, "advanced", &legacy_modes));
+        assert!(!is_mux_mode_allowed(false, "integrated", &legacy_modes));
+        assert!(is_mux_mode_allowed(true, "discrete", &legacy_modes));
+        assert!(!is_mux_mode_allowed(true, "advanced", &legacy_modes));
+        assert!(!is_mux_mode_allowed(false, "hybrid", &[]));
+    }
+
+    #[test]
+    fn board_mux_lock_skips_when_bios_reports_non_fallback_modes() {
+        assert!(!is_board_mux_supported("8BD4", Some("hybrid discrete\n")));
+        assert!(!is_board_mux_supported("8BD4", None));
+        assert!(is_board_mux_supported(
+            "8BD4",
+            Some("hybrid discrete advanced\n")
+        ));
+        assert!(is_board_mux_supported(
+            "8BD4",
+            Some("hybrid discrete integrated\n")
+        ));
+        assert!(is_board_mux_supported("8F1D", Some("hybrid discrete\n")));
+        assert!(is_board_mux_supported(
+            "UNKNOWN-BOARD",
+            Some("hybrid discrete\n")
+        ));
     }
 }

@@ -689,4 +689,15 @@ mod tests {
         assert!(cap.has_four_zone_rgb);
         assert!(cap.supports_gpu_power_boost);
     }
+
+    #[test]
+    fn board_8f1d_has_performance_modes_and_no_light_bar() {
+        let product = "HyperX OMEN Gaming Laptop 16-am2xxx";
+        let cap = crate::capabilities::detect("8F1D", product, "Intel Core Ultra 7 270HX Plus");
+        assert_eq!(cap.product_id, "8F1D");
+        assert!(cap.supports_performance_modes);
+        assert!(cap.supports_gpu_power_boost);
+        // The driver registers light bar LEDs, but the laptop has none (#560).
+        assert!(!cap.has_light_bar);
+    }
 }

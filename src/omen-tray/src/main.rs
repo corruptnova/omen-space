@@ -198,6 +198,7 @@ async fn toggle_overlay() {
 struct TrayGpuInfo {
     mode: String,
     available: bool,
+    board_mux_supported: bool,
     supported_modes: Vec<String>,
 }
 
@@ -207,8 +208,33 @@ struct Tray {
     fan_mode: String,
     gpu_mode: String,
     mux_available: bool,
+    mux_board_supported: bool,
     mux_supported_modes: Vec<String>,
     battery_info: Option<String>,
+}
+
+/// Choose which GPU MUX entries the tray menu should offer.
+/// On boards locked as unsupported (#564), hide switching entries while in
+/// `hybrid`, and keep only `hybrid` when recovering from another mode.
+fn tray_visible_gpu_modes(
+    mux_available: bool,
+    board_mux_supported: bool,
+    supported_modes: &[String],
+    cur_gpu: &str,
+) -> Vec<&'static str> {
+    if !mux_available || supported_modes.is_empty() {
+        return Vec::new();
+    }
+    if !board_mux_supported {
+        if cur_gpu != "hybrid" && supported_modes.iter().any(|m| m == "hybrid") {
+            return vec!["hybrid"];
+        }
+        return Vec::new();
+    }
+    ["hybrid", "discrete", "advanced", "integrated"]
+        .into_iter()
+        .filter(|mode| supported_modes.iter().any(|m| m == mode))
+        .collect()
 }
 
 impl ksni::Tray for Tray {
@@ -393,38 +419,39 @@ impl ksni::Tray for Tray {
             .into(),
         ];
 
-        if self.mux_available && !self.mux_supported_modes.is_empty() {
+        let gpu_modes = tray_visible_gpu_modes(
+            self.mux_available,
+            self.mux_board_supported,
+            &self.mux_supported_modes,
+            cur_gpu,
+        );
+        if !gpu_modes.is_empty() {
             let mut gpu_submenu: Vec<ksni::MenuItem<Self>> = Vec::new();
-            for mode in ["hybrid", "discrete", "advanced", "integrated"] {
-                if self.mux_supported_modes.iter().any(|m| m == mode) {
-                    let mode_owned = mode.to_string();
-                    gpu_submenu.push(
-                        CheckmarkItem {
-                            label: t(mode).into(),
-                            checked: cur_gpu == mode,
-                            activate: Box::new(move |tray: &mut Self| {
-                                let selected = mode_owned.clone();
-                                tray.gpu_mode = selected.clone();
-                                spawn_task(async move {
-                                    set_gpu_mode(&selected).await;
-                                });
-                            }),
-                            ..Default::default()
-                        }
-                        .into(),
-                    );
-                }
-            }
-            if !gpu_submenu.is_empty() {
-                items.push(
-                    SubMenu {
-                        label: t("gpu_mode").into(),
-                        submenu: gpu_submenu,
+            for mode in gpu_modes {
+                let mode_owned = mode.to_string();
+                gpu_submenu.push(
+                    CheckmarkItem {
+                        label: t(mode).into(),
+                        checked: cur_gpu == mode,
+                        activate: Box::new(move |_tray: &mut Self| {
+                            let selected = mode_owned.clone();
+                            spawn_task(async move {
+                                set_gpu_mode(&selected).await;
+                            });
+                        }),
                         ..Default::default()
                     }
                     .into(),
                 );
             }
+            items.push(
+                SubMenu {
+                    label: t("gpu_mode").into(),
+                    submenu: gpu_submenu,
+                    ..Default::default()
+                }
+                .into(),
+            );
         }
 
         items.push(MenuItem::Separator);
@@ -500,6 +527,10 @@ async fn fetch_gpu_info() -> Option<TrayGpuInfo> {
                         .get("available")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(true);
+                    let board_mux_supported = val
+                        .get("board_mux_supported")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
                     let mode = val
                         .get("mode")
                         .and_then(|v| v.as_str())
@@ -523,6 +554,7 @@ async fn fetch_gpu_info() -> Option<TrayGpuInfo> {
                     return Some(TrayGpuInfo {
                         mode,
                         available,
+                        board_mux_supported,
                         supported_modes,
                     });
                 }
@@ -892,8 +924,9 @@ async fn main() {
     let initial_fan = fetch_fan_mode().await.unwrap_or_else(|| "auto".into());
     let initial_gpu = fetch_gpu_info().await.unwrap_or_else(|| TrayGpuInfo {
         mode: "hybrid".into(),
-        available: true,
-        supported_modes: vec!["hybrid".into(), "discrete".into()],
+        available: false,
+        board_mux_supported: false,
+        supported_modes: Vec::new(),
     });
     let initial_bat = fetch_battery_info().await.unwrap_or(None);
 
@@ -902,6 +935,7 @@ async fn main() {
         fan_mode: initial_fan,
         gpu_mode: initial_gpu.mode,
         mux_available: initial_gpu.available,
+        mux_board_supported: initial_gpu.board_mux_supported,
         mux_supported_modes: initial_gpu.supported_modes,
         battery_info: initial_bat,
     };
@@ -935,6 +969,7 @@ async fn main() {
                 if let Some(new_g) = g {
                     tray.gpu_mode = new_g.mode;
                     tray.mux_available = new_g.available;
+                    tray.mux_board_supported = new_g.board_mux_supported;
                     tray.mux_supported_modes = new_g.supported_modes;
                 }
                 if let Some(new_b) = b {
@@ -943,5 +978,25 @@ async fn main() {
             });
             let _ = fut.await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tray_visible_gpu_modes;
+
+    #[test]
+    fn tray_hides_mux_modes_on_locked_boards_except_hybrid_recovery() {
+        let modes = vec!["hybrid".to_string(), "discrete".to_string()];
+        assert!(tray_visible_gpu_modes(true, false, &modes, "hybrid").is_empty());
+        assert_eq!(
+            tray_visible_gpu_modes(true, false, &modes, "discrete"),
+            vec!["hybrid"]
+        );
+        assert_eq!(
+            tray_visible_gpu_modes(true, true, &modes, "hybrid"),
+            vec!["hybrid", "discrete"]
+        );
+        assert!(tray_visible_gpu_modes(false, true, &modes, "hybrid").is_empty());
     }
 }

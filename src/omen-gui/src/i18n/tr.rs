@@ -302,6 +302,8 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("restart_now", "Yeniden Başlat"),
     ("mux_not_available_title", "Donanım MUX Anahtarı Algılanmadı"),
     ("mux_not_available_desc", "Bu cihazda donanımsal BIOS MUX anahtarı bulunmuyor veya etkin değil. Linux üzerinde hibrit grafik geçişi PRIME Render Offload ile çalışır."),
+    ("mux_board_locked_title", "Bu Modelde MUX Geçişi Kilitli"),
+    ("mux_board_locked_desc", "Bu dizüstü bilgisayar modeli donanımsal MUX anahtarını desteklemiyor olarak işaretli. Görüntü sorunlarını önlemek için geçiş kartları kilitlendi; Linux üzerinde hibrit grafik geçişi PRIME Render Offload ile çalışır. Bilgisayarınızda gerçekten donanımsal MUX anahtarı varsa lütfen bir issue açın."),
     ("mux_mode_unsupported", "Bu GPU MUX modu cihazınızın BIOS'u tarafından desteklenmiyor."),
     ("mux_hardware_group", "Donanım &amp; Ekran"),
     ("mux_displays_row", "Bağlı Ekran Çıkışları"),
