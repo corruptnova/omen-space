@@ -78,9 +78,10 @@ fn unconvert_offset(bits: u64) -> f64 {
 
 /// The offset in a reply to a read request for `plane`. `None` if the register
 /// holds something else: it is busy, reports an error, or another program sent a
-/// request of its own in between.
+/// request of its own in between. Not every CPU repeats the plane in its reply.
 fn parse_reply(reply: u64, plane: u32) -> Option<f64> {
-    (reply >> 32 == u64::from(plane) << 8).then(|| unpack_offset(reply))
+    let header = reply >> 32;
+    (header == 0 || header == u64::from(plane) << 8).then(|| unpack_offset(reply))
 }
 
 /// unpack_offset: from MSR read response → mV
@@ -1064,8 +1065,8 @@ impl UndervoltService {
                     ("cache", PLANE_CACHE),
                     ("uncore", PLANE_UNCORE),
                 ] {
-                    if let Some(resp) = read_plane(*idx) {
-                        result.insert(plane.to_string(), unpack_offset(resp).into());
+                    if let Some(mv) = read_plane(*idx).and_then(|reply| parse_reply(reply, *idx)) {
+                        result.insert(plane.to_string(), mv.into());
                     }
                 }
             }
@@ -1405,8 +1406,12 @@ impl UndervoltService {
             return Err("FAIL".to_string());
         }
         // Verify: read back and confirm
-        if let Some(readback) = read_plane(idx) {
-            let read_mv = unpack_offset(readback);
+        if let Some(reply) = read_plane(idx) {
+            let Some(read_mv) = parse_reply(reply, idx) else {
+                // Not an offset, so it doesn't show that the BIOS locked it.
+                warn!("SetOffset: verify failed: unexpected reply {reply:#x} for plane '{plane}'");
+                return Err("FAIL: MSR voltage offset could not be verified".to_string());
+            };
             let want_mv = unconvert_offset(convert_offset(mv));
             if (read_mv - want_mv).abs() > 2.0 {
                 warn!(
@@ -2051,6 +2056,18 @@ mod tests {
         // Still busy, and an error code.
         assert_eq!(super::parse_reply(0x8000_0010_0000_0000, 0), None);
         assert_eq!(super::parse_reply(0x1_f340_0000, 0), None);
+    }
+
+    #[test]
+    fn replies_for_other_planes_may_leave_out_the_plane() {
+        // From the notes in mihic/linux-intel-undervolt: GPU and cache.
+        assert_eq!(super::parse_reply(0xf000_0000, 1), Some(-125.0));
+        assert_eq!(super::parse_reply(0xecc0_0000, 2), Some(-150.390625));
+        // One that names another plane, still busy, and an error code.
+        assert_eq!(super::parse_reply(0x100_f000_0000, 2), None);
+        assert_eq!(super::parse_reply(0x8000_0210_0000_0000, 2), None);
+        assert_eq!(super::parse_reply(0x201_ecc0_0000, 2), None);
+        assert_eq!(super::parse_reply(0x1_ecc0_0000, 2), None);
     }
 
     #[test]
