@@ -31,10 +31,10 @@ impl Machine {
             };
         SystemStats {
             cpu_temp: 39 + (load / 2.0) as i32,
-            cpu_load: load,
+            cpu_load: load / 100.0,
             cpu_pwr: watts,
             gpu_temp: 48,
-            gpu_load: 12.0,
+            gpu_load: 0.12,
             gpu_pwr: 10.0,
             gpu_sample_state: omen_types::GpuSampleState::Active,
             total_pwr: watts + 18.0,
