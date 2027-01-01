@@ -1,6 +1,6 @@
 //! Development-only D-Bus service. Launch with tools/mock.py.
 use anyhow::{ensure, Result};
-use omen_types::{BatteryStatus, BatteryTelemetry, HardwareSpecs, SystemStats};
+use omen_types::{BatteryStatus, BatteryTelemetry, CoreKind, CoreTemp, HardwareSpecs, SystemStats};
 use serde_json::json;
 use std::{env, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
@@ -29,8 +29,10 @@ impl Machine {
             } else {
                 0.5
             };
+        let cpu_temp = 39 + (load / 2.0) as i32;
         SystemStats {
-            cpu_temp: 39 + (load / 2.0) as i32,
+            cpu_temp,
+            cpu_core_temps: core_temps(cpu_temp),
             cpu_load: load / 100.0,
             cpu_pwr: watts,
             gpu_temp: 48,
@@ -63,6 +65,25 @@ impl Machine {
             ..Default::default()
         }
     }
+}
+
+/// 8 P-cores and 8 E-cores, numbered as on an i7-13700HX, with one P-core running hot.
+fn core_temps(hottest: i32) -> Vec<CoreTemp> {
+    let below = [12, 9, 10, 0, 8, 5, 11, 7, 16, 15, 16, 14, 18, 17, 18, 17];
+    (0..16)
+        .map(|i| {
+            let (number, kind) = if i < 8 {
+                (i * 4, CoreKind::Performance)
+            } else {
+                (i + 24, CoreKind::Efficiency)
+            };
+            CoreTemp {
+                label: format!("Core {number}"),
+                kind,
+                temp_c: Some(hottest - below[i]),
+            }
+        })
+        .collect()
 }
 
 type Shared = Arc<Mutex<Machine>>;

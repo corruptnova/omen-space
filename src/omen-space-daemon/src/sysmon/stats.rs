@@ -172,6 +172,7 @@ pub fn fetch_system_stats() -> SystemStats {
             }
         }
     }
+    stats.cpu_core_temps = crate::sysmon::core_temps::read_core_temps(&paths.core_sensors);
     if let Some(ref p) = paths.rapl_energy_path {
         if let Ok(s) = fs::read_to_string(p) {
             if let Ok(energy) = s.trim().parse::<u64>() {

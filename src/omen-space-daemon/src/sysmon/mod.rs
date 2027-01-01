@@ -1,4 +1,5 @@
 pub mod battery;
+pub mod core_temps;
 pub mod drives;
 pub mod gpu;
 pub mod interface;
