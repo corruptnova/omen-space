@@ -67,23 +67,25 @@ impl Machine {
     }
 }
 
-/// 8 P-cores and 8 E-cores, numbered as on an i7-13700HX, with one P-core running hot.
+/// Made-up readings of an i7-13700HX, with one P-core that runs hotter than the rest. Its
+/// P-cores are Core 0, 4, 8 and so on up to 28, and its E-cores are Core 32 to 39.
 fn core_temps(hottest: i32) -> Vec<CoreTemp> {
-    let below = [12, 9, 10, 0, 8, 5, 11, 7, 16, 15, 16, 14, 18, 17, 18, 17];
-    (0..16)
-        .map(|i| {
-            let (number, kind) = if i < 8 {
-                (i * 4, CoreKind::Performance)
-            } else {
-                (i + 24, CoreKind::Efficiency)
-            };
-            CoreTemp {
-                label: format!("Core {number}"),
-                kind,
-                temp_c: Some(hottest - below[i]),
-            }
-        })
-        .collect()
+    let p_cores_cooler_by = [12, 9, 10, 0, 8, 5, 11, 7];
+    let e_cores_cooler_by = [16, 15, 16, 14, 18, 17, 18, 17];
+
+    let core = |number: i32, kind: CoreKind, cooler_by: i32| CoreTemp {
+        label: format!("Core {number}"),
+        kind,
+        temp_c: Some(hottest - cooler_by),
+    };
+    let mut cores = Vec::new();
+    for (i, cooler_by) in (0..).zip(p_cores_cooler_by) {
+        cores.push(core(4 * i, CoreKind::Performance, cooler_by));
+    }
+    for (i, cooler_by) in (0..).zip(e_cores_cooler_by) {
+        cores.push(core(32 + i, CoreKind::Efficiency, cooler_by));
+    }
+    cores
 }
 
 type Shared = Arc<Mutex<Machine>>;

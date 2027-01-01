@@ -150,36 +150,41 @@ pub struct SystemStats {
     /// Physical network adapters and latency. `None` from daemons that predate it.
     #[serde(default)]
     pub network: Option<NetworkTelemetry>,
-    /// One entry per CPU core, or per chiplet on AMD CPUs with several of them, in the
-    /// order of the kernel's numbers. Empty if the CPU has no such sensors, or from daemons
-    /// that predate it. Not smoothed, unlike `cpu_temp`.
+    /// The temperature of each CPU core, or of each chiplet on AMD CPUs with several of them,
+    /// in the order of the kernel's numbers. Not smoothed, unlike `cpu_temp`. Empty if the CPU
+    /// has no such sensors, or from daemons that predate it.
     #[serde(default)]
     pub cpu_core_temps: Vec<CoreTemp>,
 }
 
-/// What a `CoreTemp` belongs to.
+/// The kind of core that a `CoreTemp` belongs to.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CoreKind {
+    /// A P-core.
     Performance,
+    /// An E-core, or a low-power E-core.
     Efficiency,
-    /// AMD reports one temperature per chiplet, not per core.
+    /// An AMD chiplet, which is a group of cores. AMD CPUs have no readings for single cores.
     Chiplet,
-    /// A core of a CPU that has only one kind.
+    /// A core of a CPU with only one kind of core. Kinds added by a newer daemon also end up
+    /// here.
     #[default]
     #[serde(other)]
     Core,
 }
 
+/// The temperature of one core or chiplet, for example
+/// `{"label": "Core 4", "kind": "performance", "temp_c": 61}`.
 #[derive(Default, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CoreTemp {
-    /// The kernel's name for the sensor, "Core 28" or "Tccd1". It always means the same
-    /// core, so use it to remember something about one.
+    /// The kernel's name for the sensor, like "Core 28" or "Tccd1". It always means the same
+    /// core, so it is a safe key for anything stored per core.
     pub label: String,
     pub kind: CoreKind,
-    /// `None` while the sensor has no reading, as for a core that is switched off or too
-    /// cool to measure. The core stays in the list.
+    /// Degrees Celsius. `None` while the core is switched off or too cool to measure, but it
+    /// stays in the list.
     pub temp_c: Option<i32>,
 }
 
@@ -1628,23 +1633,38 @@ mod hybrid_gpu_topology_tests {
 #[cfg(test)]
 mod core_temps_tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
-    fn stats_parse_whichever_side_is_older() {
+    fn the_list_is_empty_with_an_older_daemon() {
         let mut json = serde_json::to_value(SystemStats::default()).unwrap();
         json.as_object_mut().unwrap().remove("cpu_core_temps");
-        let old: SystemStats = serde_json::from_value(json.clone()).unwrap();
-        assert!(old.cpu_core_temps.is_empty());
+        let stats: SystemStats = serde_json::from_value(json).unwrap();
+        assert!(stats.cpu_core_temps.is_empty());
+    }
 
-        json["cpu_core_temps"] = serde_json::json!([
+    #[test]
+    fn the_list_is_read_from_json() {
+        let mut json = serde_json::to_value(SystemStats::default()).unwrap();
+        json["cpu_core_temps"] = json!([
             { "label": "Core 4", "kind": "performance", "temp_c": 61 },
-            { "label": "Core 40", "kind": "a_later_kind", "temp_c": 50 },
-            { "label": "Core 41", "kind": "efficiency", "temp_c": null },
+            { "label": "Core 32", "kind": "efficiency", "temp_c": null },
+            { "label": "Core 40", "kind": "added_by_a_newer_daemon", "temp_c": 50 },
         ]);
-        let new: SystemStats = serde_json::from_value(json).unwrap();
-        assert_eq!(new.cpu_core_temps[0].kind, CoreKind::Performance);
-        assert_eq!(new.cpu_core_temps[1].kind, CoreKind::Core);
-        assert_eq!(new.cpu_core_temps[1].temp_c, Some(50));
-        assert_eq!(new.cpu_core_temps[2].temp_c, None);
+        let stats: SystemStats = serde_json::from_value(json).unwrap();
+
+        let core = |label: &str, kind, temp_c| CoreTemp {
+            label: label.into(),
+            kind,
+            temp_c,
+        };
+        assert_eq!(
+            stats.cpu_core_temps,
+            [
+                core("Core 4", CoreKind::Performance, Some(61)),
+                core("Core 32", CoreKind::Efficiency, None),
+                core("Core 40", CoreKind::Core, Some(50)),
+            ]
+        );
     }
 }
