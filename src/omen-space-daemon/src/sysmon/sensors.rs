@@ -1,4 +1,3 @@
-use crate::sysmon::core_temps::{find_core_sensors, CoreSensor};
 pub use omen_types::HardwareSpecs;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,7 +9,6 @@ use std::sync::OnceLock;
 pub struct SensorPaths {
     pub cpu_temp_path: Option<PathBuf>,
     pub cpu_pwr_path: Option<PathBuf>,
-    pub core_sensors: Vec<CoreSensor>,
     pub fan1_path: Option<PathBuf>,
     pub fan2_path: Option<PathBuf>,
     pub throttle_paths: Vec<PathBuf>,
@@ -508,7 +506,6 @@ pub fn init_sensor_paths() -> SensorPaths {
     SensorPaths {
         cpu_temp_path,
         cpu_pwr_path,
-        core_sensors: find_core_sensors(Path::new("/sys")),
         fan1_path,
         fan2_path,
         throttle_paths,

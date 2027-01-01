@@ -4,16 +4,73 @@
 use omen_types::{CoreKind, CoreTemp};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CoreSensor {
-    path: PathBuf,
+/// How often to look for sensors again. They come and go with the kernel driver, and with
+/// each core that is switched on or off.
+const RESCAN_EVERY: Duration = Duration::from_secs(10);
+
+struct CoreSensor {
+    number: u32,
     label: String,
     kind: CoreKind,
+    /// `None` if the last scan didn't find the sensor, as for a core that is switched off.
+    path: Option<PathBuf>,
 }
 
-/// Every core or chiplet sensor under `sys` (`/sys`), in the order of their numbers.
-pub(crate) fn find_core_sensors(sys: &Path) -> Vec<CoreSensor> {
+/// The sensors seen since the daemon started, in the order of their numbers.
+#[derive(Default)]
+struct CoreSensors {
+    sensors: Vec<CoreSensor>,
+    last_scan: Option<Instant>,
+}
+
+static CORE_SENSORS: Mutex<CoreSensors> = Mutex::new(CoreSensors {
+    sensors: Vec::new(),
+    last_scan: None,
+});
+
+/// The current temperature of every core, or of every chiplet if there are several.
+pub(crate) fn current_core_temps() -> Vec<CoreTemp> {
+    let mut sensors = CORE_SENSORS.lock().unwrap_or_else(|e| e.into_inner());
+    sensors.temps(Path::new("/sys"), Instant::now())
+}
+
+impl CoreSensors {
+    /// A sensor without a reading keeps its place, because clients number cores by their
+    /// order. The kernel has none for a core that is switched off or too cool to measure.
+    fn temps(&mut self, sys: &Path, now: Instant) -> Vec<CoreTemp> {
+        let due = |last| now.duration_since(last) >= RESCAN_EVERY;
+        if self.last_scan.is_none_or(due) {
+            self.update(find_core_sensors(sys));
+            self.last_scan = Some(now);
+        }
+        let read_temp = |path: &PathBuf| read(path)?.parse::<i32>().ok();
+        self.sensors
+            .iter()
+            .map(|sensor| CoreTemp {
+                label: sensor.label.clone(),
+                kind: sensor.kind,
+                temp_c: sensor.path.as_ref().and_then(read_temp).map(|t| t / 1000),
+            })
+            .collect()
+    }
+
+    /// Takes over what a scan found. Sensors it didn't find stay, but are no longer read:
+    /// some kernels before 6.8 can give their files to another core.
+    fn update(&mut self, found: Vec<CoreSensor>) {
+        for old in std::mem::replace(&mut self.sensors, found) {
+            if self.sensors.iter().all(|new| new.label != old.label) {
+                self.sensors.push(CoreSensor { path: None, ..old });
+            }
+        }
+        self.sensors.sort_by_key(|sensor| sensor.number);
+    }
+}
+
+/// Every core or chiplet sensor that is there now, under `sys` (`/sys`).
+fn find_core_sensors(sys: &Path) -> Vec<CoreSensor> {
     let performance = core_ids(sys, "cpu_core");
     let mut efficiency = core_ids(sys, "cpu_atom");
     // Low-power efficiency cores, which some CPUs list separately.
@@ -42,32 +99,20 @@ pub(crate) fn find_core_sensors(sys: &Path) -> Vec<CoreSensor> {
             } else {
                 CoreKind::Core
             };
-            let path = hwmon.join(format!("{sensor}_input"));
-            found.push((number, CoreSensor { path, label, kind }));
+            let path = Some(hwmon.join(format!("{sensor}_input")));
+            found.push(CoreSensor {
+                number,
+                label,
+                kind,
+                path,
+            });
         }
     }
     // One chiplet says no more than the CPU temperature already does.
-    if found.len() == 1 && found[0].1.kind == CoreKind::Chiplet {
+    if found.len() == 1 && found[0].kind == CoreKind::Chiplet {
         found.clear();
     }
-    found.sort_by_key(|(number, _)| *number);
-    found.into_iter().map(|(_, sensor)| sensor).collect()
-}
-
-/// A sensor without a reading keeps its place, because clients number cores by their order.
-/// The kernel has none for a core that is switched off or too cool to measure.
-pub(crate) fn read_core_temps(sensors: &[CoreSensor]) -> Vec<CoreTemp> {
-    sensors
-        .iter()
-        .map(|sensor| {
-            let milli = read(&sensor.path).and_then(|text| text.parse::<i32>().ok());
-            CoreTemp {
-                label: sensor.label.clone(),
-                kind: sensor.kind,
-                temp_c: milli.map(|milli| milli / 1000),
-            }
-        })
-        .collect()
+    found
 }
 
 /// Core IDs of the CPUs that a hybrid Intel CPU lists under `devices/<pmu>`. Empty on
@@ -138,11 +183,15 @@ mod tests {
             }
         }
 
+        fn remove(&self, n: u32, temp: u32) {
+            for file in ["label", "input"] {
+                let path = format!("class/hwmon/hwmon{n}/temp{temp}_{file}");
+                fs::remove_file(self.0.join(path)).unwrap();
+            }
+        }
+
         fn temps(&self) -> Vec<(String, CoreKind, Option<i32>)> {
-            read_core_temps(&find_core_sensors(&self.0))
-                .into_iter()
-                .map(|t| (t.label, t.kind, t.temp_c))
-                .collect()
+            tuples(CoreSensors::default().temps(&self.0, Instant::now()))
         }
     }
 
@@ -150,6 +199,15 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    fn tuples(temps: Vec<CoreTemp>) -> Vec<(String, CoreKind, Option<i32>)> {
+        let tuple = |t: CoreTemp| (t.label, t.kind, t.temp_c);
+        temps.into_iter().map(tuple).collect()
+    }
+
+    fn off(label: &str, kind: CoreKind) -> (String, CoreKind, Option<i32>) {
+        (label.to_string(), kind, None)
     }
 
     fn core(label: &str, kind: CoreKind, temp_c: i32) -> (String, CoreKind, Option<i32>) {
@@ -265,12 +323,73 @@ mod tests {
             "coretemp",
             &[(2, "Core 0", 50_000), (3, "Core 1", 51_000)],
         );
-        let sensors = find_core_sensors(&sys.0);
-        assert_eq!(sensors.len(), 2);
         fs::remove_file(sys.0.join("class/hwmon/hwmon1/temp2_input")).unwrap();
-        let temps = read_core_temps(&sensors);
-        assert_eq!(temps.len(), 2);
-        assert_eq!((temps[0].label.as_str(), temps[0].temp_c), ("Core 0", None));
-        assert_eq!(temps[1].temp_c, Some(51));
+        assert_eq!(
+            sys.temps(),
+            [
+                off("Core 0", CoreKind::Core),
+                core("Core 1", CoreKind::Core, 51),
+            ]
+        );
+    }
+
+    #[test]
+    fn sensors_that_appear_later_are_found() {
+        let sys = Sys::new("late");
+        let mut sensors = CoreSensors::default();
+        let start = Instant::now();
+        let mut temps = |scans: u32| tuples(sensors.temps(&sys.0, start + scans * RESCAN_EVERY));
+        assert_eq!(temps(0), [], "the kernel driver isn't loaded yet");
+
+        // It is now, but Core 1 is switched off.
+        sys.hwmon(
+            3,
+            "coretemp",
+            &[(2, "Core 0", 50_000), (4, "Core 2", 52_000)],
+        );
+        assert_eq!(temps(0), [], "sensors are not looked up for every reading");
+        let core_0 = core("Core 0", CoreKind::Core, 50);
+        let core_2 = core("Core 2", CoreKind::Core, 52);
+        assert_eq!(temps(1), [core_0.clone(), core_2.clone()]);
+
+        sys.hwmon(3, "coretemp", &[(3, "Core 1", 51_000)]);
+        assert_eq!(
+            temps(2),
+            [core_0, core("Core 1", CoreKind::Core, 51), core_2]
+        );
+    }
+
+    #[test]
+    fn a_core_that_is_switched_off_keeps_its_place() {
+        let sys = Sys::new("off");
+        sys.hwmon(
+            3,
+            "coretemp",
+            &[
+                (2, "Core 0", 50_000),
+                (3, "Core 1", 51_000),
+                (4, "Core 2", 52_000),
+            ],
+        );
+        let mut sensors = CoreSensors::default();
+        let start = Instant::now();
+        let mut temps = |scans: u32| tuples(sensors.temps(&sys.0, start + scans * RESCAN_EVERY));
+        temps(0);
+        let core_0 = core("Core 0", CoreKind::Core, 50);
+        let core_1_off = off("Core 1", CoreKind::Core);
+
+        sys.remove(3, 3);
+        let core_2 = core("Core 2", CoreKind::Core, 52);
+        assert_eq!(
+            temps(0),
+            [core_0.clone(), core_1_off.clone(), core_2.clone()]
+        );
+        assert_eq!(temps(1), [core_0.clone(), core_1_off.clone(), core_2]);
+
+        // Some kernels before 6.8 give its file to another core that comes back first.
+        sys.remove(3, 4);
+        sys.hwmon(3, "coretemp", &[(3, "Core 2", 62_000)]);
+        let core_2 = core("Core 2", CoreKind::Core, 62);
+        assert_eq!(temps(2), [core_0, core_1_off, core_2]);
     }
 }
