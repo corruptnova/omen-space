@@ -68,6 +68,24 @@ fn uleds_level(power: bool, brightness: u32) -> u32 {
     }
 }
 
+/// Last brightness level known to be published on `omen::kbd_backlight`
+/// (`-1` when unknown), shared across `uleds_monitor_loop`, `rgb_engine_loop`,
+/// and `reapply_after_resume` so resume-time syncs cannot desync the cache.
+static LAST_ULEDS_LEVEL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+fn record_uleds_level(level: u32) {
+    LAST_ULEDS_LEVEL.store(level.min(100) as i32, std::sync::atomic::Ordering::Relaxed);
+}
+
+async fn sync_uleds_level(level: u32) {
+    let clamped = level.min(100);
+    if LAST_ULEDS_LEVEL.load(std::sync::atomic::Ordering::Relaxed) != clamped as i32
+        && write_uleds_level(clamped).await
+    {
+        record_uleds_level(clamped);
+    }
+}
+
 /// Publish `level` on the uleds LED. Returns false if the LED is not registered.
 async fn write_uleds_level(level: u32) -> bool {
     match tokio::fs::write(ULEDS_BRIGHTNESS_PATH, level.to_string()).await {
@@ -547,7 +565,9 @@ impl RgbService {
             let g = inner.lock().await;
             uleds_level(g.config.power, g.config.brightness)
         };
-        write_uleds_level(initial).await;
+        if write_uleds_level(initial).await {
+            record_uleds_level(initial);
+        }
 
         // Reads on /dev/uleds block until the desktop changes the brightness,
         // possibly forever.  Do NOT use tokio::fs here: it parks the read on
@@ -584,6 +604,7 @@ impl RgbService {
             {
                 let mut g = inner.lock().await;
                 let clamped = new_brightness.clamp(0, 100) as u32;
+                record_uleds_level(clamped);
                 // Echo of a level we published ourselves: nothing to do.
                 if clamped == uleds_level(g.config.power, g.config.brightness) {
                     continue;
@@ -652,7 +673,6 @@ impl RgbService {
         let mut mcu_sig: Option<[u8; HidPerKeyBackend::MCU_RECORD_LEN]> = None;
         let mut last_frame_at = std::time::Instant::now();
         let mut recent_keys: Vec<(f64, f64, f64)> = Vec::with_capacity(32);
-        let mut last_uleds_level: Option<u32> = None;
         let mut interactive_settle = InteractiveSettle::default();
         // Static per-key modes are written once; the keyboard firmware can then
         // overwrite them on its own (e.g. holding Fn lights only the Fn keys and
@@ -870,9 +890,7 @@ impl RgbService {
                 // Mirror GUI/CLI/tray brightness changes to the uleds LED so the
                 // desktop's keyboard-brightness slider/OSD stays in sync.
                 let level = uleds_level(snap.power, snap.brightness);
-                if last_uleds_level != Some(level) && write_uleds_level(level).await {
-                    last_uleds_level = Some(level);
-                }
+                sync_uleds_level(level).await;
                 last_per_key_rgb = None;
                 last_lamp_rgb = None;
                 last_sysfs_rgb = None;
@@ -1596,7 +1614,7 @@ impl RgbService {
                 }
             };
             if publish_zero {
-                write_uleds_level(0).await;
+                sync_uleds_level(0).await;
             }
             if notify {
                 wakeup.notify_one();
