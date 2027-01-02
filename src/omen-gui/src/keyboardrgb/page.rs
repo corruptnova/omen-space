@@ -84,9 +84,19 @@ pub fn build_page() -> adw::PreferencesPage {
         )
     };
     std_kb_group.add(&std_kb_grid);
+    let kb_unsupported = state_json_opt
+        .as_ref()
+        .and_then(|s| s["unsupported"].as_bool())
+        .unwrap_or(false);
+    if kb_unsupported {
+        std_kb_grid.set_sensitive(false);
+        std_kb_group.set_description(Some(crate::i18n::t("kb_rgb_unsupported")));
+    }
     page.add(&std_kb_group);
 
-    if let Some(state_json) = &state_json_opt {
+    if kb_unsupported {
+        apply_anim("static", 50.0);
+    } else if let Some(state_json) = &state_json_opt {
         if let Some(mode_str) = state_json["mode"].as_str() {
             let speed = state_json["speed"].as_f64().unwrap_or(50.0);
             apply_anim(mode_str, speed);

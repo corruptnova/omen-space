@@ -818,6 +818,7 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("macro_action_calc_hint_minimal_missing", "Minimal birleştiriciler (niri/sway/Hyprland) genellikle XF86Calculator bağlamaz. Bir hesap makinesi (ör. qalculate-gtk veya gnome-calculator) kurup \"Hesap Makinesini Aç\"ı seçin."),
     ("macro_action_calc_hint_de", "Bu masaüstü ortamı genellikle XF86Calculator tuşunu yerel olarak işler. Varsayılanı korumak iki pencere açılmasını önler."),
     ("macro_action_calc_hint_other", "Masaüstü ortamınız XF86Calculator işliyorsa Varsayılanı koruyun; aksi halde kurulu bir hesap makinesini başlatmak için \"Hesap Makinesini Aç\"ı seçin."),
+    ("kb_rgb_unsupported", "Bu cihazda klavye RGB kontrolü desteklenmiyor veya uyumlu bir RGB sürücüsü etkin değil."),
 ];
 
 pub(super) fn translate(key: &str) -> Option<&'static str> {

@@ -817,6 +817,7 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("macro_action_calc_hint_minimal_missing", "精简合成器（niri/sway/Hyprland）通常未绑定 XF86Calculator。请先安装计算器（如 qalculate-gtk 或 gnome-calculator）再选择“打开计算器”。"),
     ("macro_action_calc_hint_de", "当前桌面环境通常已原生响应 XF86Calculator，保持“默认”可避免同时打开两个计算器窗口。"),
     ("macro_action_calc_hint_other", "若桌面环境已处理 XF86Calculator 请保持“默认”；否则可选择“打开计算器”直接启动已安装的计算器。"),
+    ("kb_rgb_unsupported", "此设备不支持键盘 RGB 控制，或未激活兼容的 RGB 驱动程序。"),
 ];
 
 pub(super) fn translate(key: &str) -> Option<&'static str> {

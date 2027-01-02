@@ -818,6 +818,7 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("macro_action_calc_hint_minimal_missing", "I compositor minimali (niri/sway/Hyprland) di solito non associano XF86Calculator. Installa una calcolatrice (es. qalculate-gtk o gnome-calculator) e scegli «Apri calcolatrice»."),
     ("macro_action_calc_hint_de", "Questo ambiente desktop gestisce normalmente XF86Calculator nativamente. Mantenere Predefinita evita di aprire due finestre."),
     ("macro_action_calc_hint_other", "Mantieni Predefinita se il desktop gestisce XF86Calculator, oppure scegli «Apri calcolatrice» per avviare una calcolatrice installata direttamente."),
+    ("kb_rgb_unsupported", "Il controllo RGB della tastiera non è supportato su questo dispositivo o nessun driver RGB compatibile è attivo."),
 ];
 
 pub(super) fn translate(key: &str) -> Option<&'static str> {

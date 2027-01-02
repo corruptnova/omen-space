@@ -818,6 +818,7 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("macro_action_calc_hint_minimal_missing", "Minimal compositors (niri/sway/Hyprland) usually do not bind XF86Calculator. Install a calculator (e.g. qalculate-gtk or gnome-calculator) and select \"Open Calculator\"."),
     ("macro_action_calc_hint_de", "This desktop environment normally handles XF86Calculator natively. Keeping Default avoids opening two calculator windows."),
     ("macro_action_calc_hint_other", "Keep Default if your desktop handles XF86Calculator, or choose \"Open Calculator\" to launch an installed calculator directly."),
+    ("kb_rgb_unsupported", "Keyboard RGB control is not supported on this device or no compatible RGB driver is active."),
 ];
 
 pub(super) fn translate(key: &str) -> Option<&'static str> {
