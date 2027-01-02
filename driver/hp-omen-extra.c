@@ -363,6 +363,7 @@ struct hp_omen_rgb {
 	bool keyboard;
 	bool hardware_on;
 	bool hardware_full;
+	bool was_on_before_suspend;
 	bool use_lightbar_query;
 	bool suspended;
 	bool initialized;
@@ -654,6 +655,7 @@ static void hp_omen_rgb_init_state(struct hp_omen_rgb *rgb,
 	rgb->keyboard = keyboard;
 	rgb->hardware_on = false;
 	rgb->hardware_full = false;
+	rgb->was_on_before_suspend = false;
 	rgb->initialized = true;
 }
 
@@ -798,17 +800,31 @@ static bool hp_omen_pm_registered;
 
 static void hp_omen_rgb_suspend(struct hp_omen_rgb *rgb)
 {
-	bool turn_off;
+	bool turn_off = false;
+	u8 raw = 0;
 
 	if (!rgb->initialized)
 		return;
 
 	mutex_lock(&rgb->lock);
 	rgb->suspended = true;
-	turn_off = rgb->keyboard && rgb->hardware_on;
 	mutex_unlock(&rgb->lock);
 
 	cancel_delayed_work_sync(&rgb->work);
+
+	if (rgb->keyboard) {
+		mutex_lock(&rgb->lock);
+		if (!hp_omen_read_brightness(&raw))
+			rgb->hardware_on = hp_omen_brightness_is_on(raw);
+		rgb->was_on_before_suspend =
+			rgb->hardware_on && hp_omen_keyboard_any_on(rgb);
+		turn_off = rgb->hardware_on;
+		mutex_unlock(&rgb->lock);
+	} else {
+		mutex_lock(&rgb->lock);
+		rgb->was_on_before_suspend = true;
+		mutex_unlock(&rgb->lock);
+	}
 
 	if (turn_off) {
 		msleep(HP_OMEN_RGB_CMD_GAP_MS);
@@ -823,6 +839,9 @@ static void hp_omen_rgb_suspend(struct hp_omen_rgb *rgb)
 
 static void hp_omen_rgb_resume(struct hp_omen_rgb *rgb)
 {
+	bool restore;
+	unsigned int i;
+
 	if (!rgb->initialized || !rgb->registered)
 		return;
 
@@ -831,14 +850,24 @@ static void hp_omen_rgb_resume(struct hp_omen_rgb *rgb)
 	rgb->hardware_on = false;
 	rgb->hardware_full = false;
 	rgb->table_valid = false;
-	rgb->dirty = BIT(rgb->zone_count) - 1;
+	restore = !rgb->keyboard || rgb->was_on_before_suspend;
+	if (restore) {
+		rgb->dirty = BIT(rgb->zone_count) - 1;
+	} else {
+		rgb->dirty = 0;
+		for (i = 0; i < rgb->zone_count; i++) {
+			rgb->zones[i].effective_brightness = 0;
+			rgb->zones[i].mc.led_cdev.brightness = 0;
+		}
+	}
 	mutex_unlock(&rgb->lock);
 
 	/*
 	 * Give the EC and hp-wmi resume handler time to finish before
 	 * re-issuing LM05 + LM03 backlight commands after suspend.
 	 */
-	hp_omen_schedule_flush_delay(rgb, HP_OMEN_RGB_RESUME_MS);
+	if (restore)
+		hp_omen_schedule_flush_delay(rgb, HP_OMEN_RGB_RESUME_MS);
 }
 
 static int hp_omen_pm_notify(struct notifier_block *nb, unsigned long action,
