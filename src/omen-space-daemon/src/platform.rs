@@ -596,9 +596,10 @@ impl PlatformService {
         }
     }
 
-    async fn apply_off_state_policy(&self) {
+    async fn apply_off_state_policy(&self, reason: crate::battery_limit::OffStateReason) {
         use crate::battery_limit::{
-            detect_backend, read_sysfs_battery_reading, BackendKind, HpWmiSysfsBackend,
+            detect_backend, prefers_inhibit_for_shutdown, read_sysfs_battery_reading, BackendKind,
+            HpWmiSysfsBackend,
         };
         let _op_guard = self.battery_op_lock.lock().await;
         self.battery_paused.store(true, Ordering::SeqCst);
@@ -609,9 +610,17 @@ impl PlatformService {
         if backend != BackendKind::HpWmiMode {
             return;
         }
-        let cfg = {
+        let (cfg, prefer_inhibit) = {
             let g = self.inner.lock().await;
-            g.config.to_limiter_config()
+            let board_id = g
+                .static_info
+                .get("board_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            (
+                g.config.to_limiter_config(),
+                prefers_inhibit_for_shutdown(board_id),
+            )
         };
         let limiter_arc = self.limiter.clone();
         let _ = tokio::task::spawn_blocking(move || {
@@ -619,7 +628,7 @@ impl PlatformService {
             let mut writer = HpWmiSysfsBackend::system();
             let mut lim = limiter_arc.lock().unwrap_or_else(|e| e.into_inner());
             lim.hold_supported = crate::battery_limit::hold_supported();
-            let applied = lim.on_shutdown(reading, &cfg, &mut writer);
+            let applied = lim.on_off_state(reason, reading, &cfg, prefer_inhibit, &mut writer);
             if lim.hold_rejected {
                 crate::battery_limit::mark_hold_unsupported();
             }
@@ -629,7 +638,8 @@ impl PlatformService {
     }
 
     pub async fn prepare_for_sleep(&self) {
-        self.apply_off_state_policy().await;
+        self.apply_off_state_policy(crate::battery_limit::OffStateReason::Suspend)
+            .await;
     }
 
     pub async fn resume_from_sleep(&self) {
@@ -645,8 +655,8 @@ impl PlatformService {
         self.apply_battery_limit_once(true).await;
     }
 
-    pub async fn shutdown_battery_limiter(&self) {
-        self.apply_off_state_policy().await;
+    pub async fn shutdown_battery_limiter(&self, reason: crate::battery_limit::OffStateReason) {
+        self.apply_off_state_policy(reason).await;
     }
 
     async fn monitor_loop(inner: Arc<Mutex<PlatformInner>>) {

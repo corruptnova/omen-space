@@ -2136,8 +2136,9 @@ static DEVICE_ATTR_RO(chassis_temp);
  * Writable states (strictly whitelisted — force-discharge 0x0200 and ship
  * modes 0x0600/0x0700 are intentionally refused):
  *   auto    (0x0000) — normal charging
- *   inhibit (0x0500) — SBIS inhibit charging while running
- *   hold    (0x0300) — SBTC hold charging across shutdown
+ *   inhibit (0x0500) — SBIS inhibit charging (persists across s2idle and S5 on 88F7)
+ *   hold    (0x0300) — SBTC hold charging across shutdown (acts as low-current
+ *                      trickle charge <= 512 mA on some firmware such as 88F7)
  */
 static ssize_t battery_charge_mode_show(struct device *dev,
 					struct device_attribute *attr, char *buf)

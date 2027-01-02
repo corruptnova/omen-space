@@ -58,6 +58,21 @@ trait Login1Manager {
 
     #[zbus(signal)]
     fn prepare_for_sleep(&self, start: bool) -> zbus::Result<()>;
+
+    #[zbus(property)]
+    fn preparing_for_shutdown(&self) -> zbus::Result<bool>;
+}
+
+async fn detect_shutdown_reason() -> battery_limit::OffStateReason {
+    let check = async {
+        let conn = zbus::Connection::system().await?;
+        let proxy = Login1ManagerProxy::new(&conn).await?;
+        proxy.preparing_for_shutdown().await
+    };
+    match tokio::time::timeout(std::time::Duration::from_millis(300), check).await {
+        Ok(Ok(false)) => battery_limit::OffStateReason::DaemonRestart,
+        _ => battery_limit::OffStateReason::Shutdown,
+    }
 }
 
 async fn acquire_sleep_inhibitor(proxy: &Login1ManagerProxy<'_>) -> Option<zbus::OwnedFd> {
@@ -103,7 +118,7 @@ fn spawn_sleep_monitor(
                 continue;
             };
             if args.start {
-                info!("PrepareForSleep(true) — applying battery off-state charge policy...");
+                info!("PrepareForSleep(true) — applying battery suspend charge policy...");
                 platform_service.prepare_for_sleep().await;
                 drop(lock_fd.take());
             } else {
@@ -367,8 +382,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
 
     shutdown_fut.await;
-    info!("Shutdown signal received — applying battery off-state charge policy...");
-    platform_service.shutdown_battery_limiter().await;
+    let shutdown_reason = detect_shutdown_reason().await;
+    info!("Shutdown signal received ({shutdown_reason:?}) — applying battery off-state charge policy...");
+    platform_service
+        .shutdown_battery_limiter(shutdown_reason)
+        .await;
     network_service.shutdown().await;
     // Last: a clean shutdown keeps the undervolt for the next boot.
     undervolt_service.mark_clean_shutdown().await;

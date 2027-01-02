@@ -36,6 +36,25 @@ impl ChargeMode {
     }
 }
 
+/// Distinguishes suspend, S5 shutdown, and daemon restart off-state policies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OffStateReason {
+    Suspend,
+    Shutdown,
+    DaemonRestart,
+}
+
+/// Boards where WMI 0x2B `inhibit (0x0500)` persists across S5 and must not be
+/// overwritten by `hold (0x0300)` on shutdown.
+const INHIBIT_ACROSS_SHUTDOWN_BOARDS: &[&str] = &["88F7"];
+
+pub fn prefers_inhibit_for_shutdown(board_id: &str) -> bool {
+    let board_id = board_id.trim();
+    INHIBIT_ACROSS_SHUTDOWN_BOARDS
+        .iter()
+        .any(|b| b.eq_ignore_ascii_case(board_id))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LimiterState {
@@ -252,15 +271,27 @@ pub struct HysteresisLimiter {
     force_reconcile: bool,
     /// Whether to attempt `hold` on shutdown (false when known unsupported).
     pub hold_supported: bool,
-    /// Set by `on_shutdown` when the firmware refused `hold` but accepted the
+    /// Set by `on_off_state` when the firmware refused `hold` but accepted the
     /// `auto` fallback, i.e. `hold` is unsupported on this machine.
     pub hold_rejected: bool,
+    /// Pre-suspend capacity and mode recorded to warn about unexpected charge
+    /// drift while suspended, consumed on the first tick after wake.
+    pending_wake_check: Option<(u8, ChargeMode)>,
 }
 
 impl Default for HysteresisLimiter {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn wake_drift_warning(pre_cap: u8, pre_mode: ChargeMode, current_cap: u8) -> Option<String> {
+    (current_cap >= pre_cap.saturating_add(2)).then(|| {
+        format!(
+            "capacity rose from {pre_cap}% to {current_cap}% while suspended in '{}'",
+            pre_mode.as_str()
+        )
+    })
 }
 
 impl HysteresisLimiter {
@@ -273,6 +304,7 @@ impl HysteresisLimiter {
             force_reconcile: false,
             hold_supported: true,
             hold_rejected: false,
+            pending_wake_check: None,
         }
     }
 
@@ -349,6 +381,7 @@ impl HysteresisLimiter {
         *cfg = sanitized;
 
         if !cfg.enabled {
+            self.pending_wake_check = None;
             if (self.state != LimiterState::Disabled
                 || self.last_written_mode != Some(ChargeMode::Auto)
                 || self.force_reconcile)
@@ -358,6 +391,12 @@ impl HysteresisLimiter {
                 self.force_reconcile = false;
             }
             return false;
+        }
+
+        if let Some((pre_cap, pre_mode)) = self.pending_wake_check.take() {
+            if let Some(msg) = wake_drift_warning(pre_cap, pre_mode, reading.capacity) {
+                warn!("BatteryLimiter: {msg}");
+            }
         }
 
         if cfg.bypass && (reading.is_full || reading.capacity >= 99) {
@@ -476,18 +515,40 @@ impl HysteresisLimiter {
         cleared_bypass
     }
 
-    /// Applies the configured off-state firmware charge mode before daemon exit / shutdown.
-    pub fn on_shutdown(
+    /// Applies the configured off-state firmware charge mode before suspend,
+    /// S5 shutdown, or daemon restart.
+    pub fn on_off_state(
         &mut self,
+        reason: OffStateReason,
         reading: Option<BatteryReading>,
         cfg: &BatteryLimitConfig,
+        prefer_inhibit_on_shutdown: bool,
         writer: &mut impl ChargeModeWriter,
     ) -> Option<ChargeMode> {
         self.hold_rejected = false;
+        self.pending_wake_check = None;
         let cap = reading.map(|r| r.capacity).unwrap_or(100);
+
+        if reason == OffStateReason::DaemonRestart {
+            if !cfg.enabled || cfg.bypass {
+                if self.state != LimiterState::Disabled {
+                    let _ = self.write_mode(writer, ChargeMode::Auto, "restart_auto", cap);
+                    return Some(ChargeMode::Auto);
+                }
+                return None;
+            }
+            info!("BatteryLimiter [restart]: cap={cap}% leaving firmware mode unchanged");
+            return None;
+        }
+
         if !cfg.enabled || cfg.bypass {
             if self.state != LimiterState::Disabled {
-                let _ = self.write_mode(writer, ChargeMode::Auto, "shutdown_auto", cap);
+                let tag = match reason {
+                    OffStateReason::Suspend => "suspend_auto",
+                    OffStateReason::Shutdown => "shutdown_auto",
+                    OffStateReason::DaemonRestart => "restart_auto",
+                };
+                let _ = self.write_mode(writer, ChargeMode::Auto, tag, cap);
             }
             return Some(ChargeMode::Auto);
         }
@@ -499,8 +560,37 @@ impl HysteresisLimiter {
         // (EC ACCC == 0). Skip `hold` when already full / reading is missing,
         // and only treat a rejection as permanent firmware non-support when on
         // AC below 100%.
-        let want_hold = reading.is_some() && cfg.off_hold && !is_full && cap > cfg.start_pct;
-        if want_hold && self.hold_supported {
+        let want_off_limit = reading.is_some() && cfg.off_hold && !is_full && cap > cfg.start_pct;
+        if want_off_limit && (reason == OffStateReason::Suspend || prefer_inhibit_on_shutdown) {
+            let tag = match reason {
+                OffStateReason::Suspend => "suspend",
+                OffStateReason::Shutdown => "shutdown",
+                OffStateReason::DaemonRestart => "restart",
+            };
+            match writer.set_mode(ChargeMode::Inhibit) {
+                Ok(()) => {
+                    info!("BatteryLimiter [{tag}]: cap={cap}% on_ac={on_ac} -> inhibit");
+                    self.last_written_mode = Some(ChargeMode::Inhibit);
+                    if reason == OffStateReason::Suspend {
+                        self.pending_wake_check = Some((cap, ChargeMode::Inhibit));
+                    }
+                    return Some(ChargeMode::Inhibit);
+                }
+                Err(e) => {
+                    warn!(
+                        "BatteryLimiter [{tag}]: cap={cap}% on_ac={on_ac} -> inhibit failed: {e}"
+                    );
+                    return match reason {
+                        OffStateReason::Shutdown => self
+                            .write_mode(writer, ChargeMode::Auto, "shutdown_inhibit_fallback", cap)
+                            .then_some(ChargeMode::Auto),
+                        OffStateReason::Suspend => None,
+                        OffStateReason::DaemonRestart => None,
+                    };
+                }
+            }
+        }
+        if want_off_limit && self.hold_supported {
             match writer.set_mode(ChargeMode::Hold) {
                 Ok(()) => {
                     info!("BatteryLimiter [shutdown]: cap={cap}% on_ac={on_ac} -> hold");
@@ -533,12 +623,24 @@ impl HysteresisLimiter {
                 }
             }
         }
-        let reason = if cfg.off_hold && is_full && cap > cfg.start_pct {
-            "shutdown_full"
-        } else {
-            "shutdown"
+        let tag = match reason {
+            OffStateReason::Suspend => {
+                if cfg.off_hold && is_full && cap > cfg.start_pct {
+                    "suspend_full"
+                } else {
+                    "suspend"
+                }
+            }
+            OffStateReason::Shutdown => {
+                if cfg.off_hold && is_full && cap > cfg.start_pct {
+                    "shutdown_full"
+                } else {
+                    "shutdown"
+                }
+            }
+            OffStateReason::DaemonRestart => "restart",
         };
-        self.write_mode(writer, ChargeMode::Auto, reason, cap)
+        self.write_mode(writer, ChargeMode::Auto, tag, cap)
             .then_some(ChargeMode::Auto)
     }
 }
@@ -700,13 +802,22 @@ mod tests {
         let mut c = cfg(80, 75);
 
         let high = Some(reading(79, false, false));
-        assert_eq!(lim.on_shutdown(high, &c, &mut fw), Some(ChargeMode::Hold));
+        assert_eq!(
+            lim.on_off_state(OffStateReason::Shutdown, high, &c, false, &mut fw),
+            Some(ChargeMode::Hold)
+        );
 
         let low = Some(reading(40, false, false));
-        assert_eq!(lim.on_shutdown(low, &c, &mut fw), Some(ChargeMode::Auto));
+        assert_eq!(
+            lim.on_off_state(OffStateReason::Shutdown, low, &c, false, &mut fw),
+            Some(ChargeMode::Auto)
+        );
 
         c.off_hold = false;
-        assert_eq!(lim.on_shutdown(high, &c, &mut fw), Some(ChargeMode::Auto));
+        assert_eq!(
+            lim.on_off_state(OffStateReason::Shutdown, high, &c, false, &mut fw),
+            Some(ChargeMode::Auto)
+        );
     }
 
     #[test]
@@ -718,14 +829,20 @@ mod tests {
         let c = cfg(80, 75);
         let high = Some(reading(95, true, false));
 
-        assert_eq!(lim.on_shutdown(high, &c, &mut fw), Some(ChargeMode::Auto));
+        assert_eq!(
+            lim.on_off_state(OffStateReason::Shutdown, high, &c, false, &mut fw),
+            Some(ChargeMode::Auto)
+        );
         assert!(lim.hold_rejected);
         assert!(!lim.hold_supported);
         assert_eq!(fw.read_mode().as_deref(), Some("auto"));
 
         // Subsequent shutdown in the same daemon lifetime skips `hold`.
         fw.calls.clear();
-        assert_eq!(lim.on_shutdown(high, &c, &mut fw), Some(ChargeMode::Auto));
+        assert_eq!(
+            lim.on_off_state(OffStateReason::Shutdown, high, &c, false, &mut fw),
+            Some(ChargeMode::Auto)
+        );
         assert_eq!(fw.calls, vec![ChargeMode::Auto]);
     }
 
@@ -739,7 +856,7 @@ mod tests {
         // 100% / is_full=true: HP BIOS SBCO returns 0x35 when MBFC==1; must skip hold.
         let full_100 = Some(reading(100, true, true));
         assert_eq!(
-            lim.on_shutdown(full_100, &c, &mut fw),
+            lim.on_off_state(OffStateReason::Shutdown, full_100, &c, false, &mut fw),
             Some(ChargeMode::Auto)
         );
         assert!(!lim.hold_rejected);
@@ -750,7 +867,7 @@ mod tests {
         fw.calls.clear();
         let full_99 = Some(reading(99, true, true));
         assert_eq!(
-            lim.on_shutdown(full_99, &c, &mut fw),
+            lim.on_off_state(OffStateReason::Shutdown, full_99, &c, false, &mut fw),
             Some(ChargeMode::Auto)
         );
         assert!(!lim.hold_rejected);
@@ -759,7 +876,10 @@ mod tests {
 
         // Missing battery reading: safe fallback to auto, never poison support flag.
         fw.calls.clear();
-        assert_eq!(lim.on_shutdown(None, &c, &mut fw), Some(ChargeMode::Auto));
+        assert_eq!(
+            lim.on_off_state(OffStateReason::Shutdown, None, &c, false, &mut fw),
+            Some(ChargeMode::Auto)
+        );
         assert!(!lim.hold_rejected);
         assert!(lim.hold_supported);
         assert_eq!(fw.calls, vec![ChargeMode::Auto]);
@@ -774,7 +894,7 @@ mod tests {
         let unplugged = Some(reading(85, false, false));
 
         assert_eq!(
-            lim.on_shutdown(unplugged, &c, &mut fw),
+            lim.on_off_state(OffStateReason::Shutdown, unplugged, &c, false, &mut fw),
             Some(ChargeMode::Auto)
         );
         assert!(!lim.hold_rejected);
@@ -790,12 +910,18 @@ mod tests {
         fw.reject_hold = true;
         let c = cfg(85, 70);
         let ac_85 = Some(reading(85, true, false));
-        assert_eq!(lim.on_shutdown(ac_85, &c, &mut fw), Some(ChargeMode::Auto));
+        assert_eq!(
+            lim.on_off_state(OffStateReason::Shutdown, ac_85, &c, false, &mut fw),
+            Some(ChargeMode::Auto)
+        );
         assert!(lim.hold_rejected);
 
         lim.hold_supported = true;
         fw.reject_hold = false;
-        assert_eq!(lim.on_shutdown(ac_85, &c, &mut fw), Some(ChargeMode::Hold));
+        assert_eq!(
+            lim.on_off_state(OffStateReason::Shutdown, ac_85, &c, false, &mut fw),
+            Some(ChargeMode::Hold)
+        );
         assert!(!lim.hold_rejected);
 
         // F1: Legacy marker without `(v2)` must not permanently block `hold`.
@@ -819,7 +945,10 @@ mod tests {
         let c = cfg(80, 75);
         let high = Some(reading(95, true, false));
 
-        assert_eq!(lim.on_shutdown(high, &c, &mut fw), Some(ChargeMode::Auto));
+        assert_eq!(
+            lim.on_off_state(OffStateReason::Shutdown, high, &c, false, &mut fw),
+            Some(ChargeMode::Auto)
+        );
         assert!(!lim.hold_rejected);
         assert_eq!(fw.calls, vec![ChargeMode::Auto]);
     }
@@ -832,7 +961,10 @@ mod tests {
         let c = cfg(80, 75);
         let high = Some(reading(95, true, false));
 
-        assert_eq!(lim.on_shutdown(high, &c, &mut fw), None);
+        assert_eq!(
+            lim.on_off_state(OffStateReason::Shutdown, high, &c, false, &mut fw),
+            None
+        );
         assert!(!lim.hold_rejected);
         assert!(fw.calls.is_empty());
     }
@@ -983,5 +1115,103 @@ mod tests {
             false
         }));
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn suspend_keeps_inhibit_and_skips_hold() {
+        let mut lim = HysteresisLimiter::new();
+        let mut fw = FakeWriter::new();
+        let c = cfg(80, 75);
+        let high = Some(reading(79, true, false));
+
+        assert_eq!(
+            lim.on_off_state(OffStateReason::Suspend, high, &c, false, &mut fw),
+            Some(ChargeMode::Inhibit)
+        );
+        assert_eq!(fw.calls, vec![ChargeMode::Inhibit]);
+        assert!(!lim.hold_rejected);
+        assert!(lim.hold_supported);
+        assert_eq!(lim.pending_wake_check, Some((79, ChargeMode::Inhibit)));
+    }
+
+    #[test]
+    fn daemon_restart_leaves_firmware_mode_untouched() {
+        let mut lim = HysteresisLimiter::new();
+        let mut fw = FakeWriter::new();
+        fw.current = "inhibit".to_string();
+        let mut c = cfg(80, 75);
+        let high = Some(reading(79, true, false));
+
+        assert_eq!(
+            lim.on_off_state(OffStateReason::DaemonRestart, high, &c, false, &mut fw),
+            None
+        );
+        assert!(fw.calls.is_empty());
+        assert_eq!(fw.read_mode().as_deref(), Some("inhibit"));
+
+        c.bypass = true;
+        assert_eq!(
+            lim.on_off_state(OffStateReason::DaemonRestart, high, &c, false, &mut fw),
+            Some(ChargeMode::Auto)
+        );
+        assert_eq!(fw.calls, vec![ChargeMode::Auto]);
+
+        c.bypass = false;
+        c.enabled = false;
+        lim.state = LimiterState::Disabled;
+        fw.calls.clear();
+        assert_eq!(
+            lim.on_off_state(OffStateReason::DaemonRestart, high, &c, false, &mut fw),
+            None
+        );
+        assert!(fw.calls.is_empty());
+    }
+
+    #[test]
+    fn shutdown_prefers_inhibit_on_88f7_and_falls_back_without_marking_hold_unsupported() {
+        assert!(prefers_inhibit_for_shutdown("88F7"));
+        assert!(prefers_inhibit_for_shutdown(" 88f7 "));
+        assert!(!prefers_inhibit_for_shutdown("878A"));
+
+        let mut lim = HysteresisLimiter::new();
+        let mut fw = FakeWriter::new();
+        let c = cfg(80, 75);
+        let high = Some(reading(79, true, false));
+
+        assert_eq!(
+            lim.on_off_state(OffStateReason::Shutdown, high, &c, true, &mut fw),
+            Some(ChargeMode::Inhibit)
+        );
+        assert_eq!(fw.calls, vec![ChargeMode::Inhibit]);
+        assert!(!lim.hold_rejected);
+
+        fw.calls.clear();
+        fw.fail_next = true;
+        assert_eq!(
+            lim.on_off_state(OffStateReason::Shutdown, high, &c, true, &mut fw),
+            Some(ChargeMode::Auto)
+        );
+        assert_eq!(fw.calls, vec![ChargeMode::Auto]);
+        assert!(!lim.hold_rejected);
+        assert!(lim.hold_supported);
+    }
+
+    #[test]
+    fn wake_drift_warning_flags_jump_of_two_pct_or_more() {
+        assert_eq!(wake_drift_warning(80, ChargeMode::Inhibit, 81), None);
+        assert!(wake_drift_warning(80, ChargeMode::Inhibit, 82)
+            .is_some_and(|m| m.contains("80%") && m.contains("82%") && m.contains("inhibit")));
+
+        let mut lim = HysteresisLimiter::new();
+        let mut fw = FakeWriter::new();
+        let mut c = cfg(80, 75);
+        lim.pending_wake_check = Some((80, ChargeMode::Inhibit));
+        assert!(!lim.tick(reading(82, true, false), &mut c, &mut fw));
+        assert_eq!(lim.pending_wake_check, None);
+
+        lim.pending_wake_check = Some((80, ChargeMode::Inhibit));
+        c.enabled = false;
+        assert!(!lim.tick(reading(82, true, false), &mut c, &mut fw));
+        assert_eq!(lim.pending_wake_check, None);
     }
 }
