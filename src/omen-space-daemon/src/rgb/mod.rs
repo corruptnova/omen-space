@@ -2439,7 +2439,10 @@ mod uleds_tests {
                 std::fs::read_to_string(z.join("multi_intensity")).unwrap(),
                 "127 64 0"
             );
-            assert_eq!(std::fs::read_to_string(z.join("brightness")).unwrap(), "255");
+            assert_eq!(
+                std::fs::read_to_string(z.join("brightness")).unwrap(),
+                "255"
+            );
         }
 
         cfg.power = false;
