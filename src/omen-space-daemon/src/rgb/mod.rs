@@ -1677,12 +1677,17 @@ impl RgbService {
             "lightbar_mode": g.config.lightbar_mode,
             "lightbar_speed": g.config.lightbar_speed,
         });
-        if !g.hw.available && !g.hid_per_key.is_available() {
-            snap["unavailable_reason"] = serde_json::Value::String(
+        if !any_driver {
+            let wmi_rgb_disabled =
+                crate::capabilities::detect(&g.hw.board_id, "", "").disable_wmi_rgb;
+            let reason = if wmi_rgb_disabled {
+                "Keyboard RGB on this board uses an unsupported non-WMI controller \
+                 (WMI RGB is disabled to protect the backlight)."
+            } else {
                 "RGB kernel module not loaded. Install 'hp_omen_extra' or 'omen-rgb-keyboard'. \
                  No HID per-key device found either."
-                    .to_string(),
-            );
+            };
+            snap["unavailable_reason"] = serde_json::Value::String(reason.to_string());
         }
         snap.to_string()
     }
