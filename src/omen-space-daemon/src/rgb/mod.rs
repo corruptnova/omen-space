@@ -68,6 +68,24 @@ fn uleds_level(power: bool, brightness: u32) -> u32 {
     }
 }
 
+/// Last brightness level known to be published on `omen::kbd_backlight`
+/// (`-1` when unknown), shared across `uleds_monitor_loop`, `rgb_engine_loop`,
+/// and `reapply_after_resume` so resume-time syncs cannot desync the cache.
+static LAST_ULEDS_LEVEL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+fn record_uleds_level(level: u32) {
+    LAST_ULEDS_LEVEL.store(level.min(100) as i32, std::sync::atomic::Ordering::Relaxed);
+}
+
+async fn sync_uleds_level(level: u32) {
+    let clamped = level.min(100);
+    if LAST_ULEDS_LEVEL.load(std::sync::atomic::Ordering::Relaxed) != clamped as i32
+        && write_uleds_level(clamped).await
+    {
+        record_uleds_level(clamped);
+    }
+}
+
 /// Publish `level` on the uleds LED. Returns false if the LED is not registered.
 async fn write_uleds_level(level: u32) -> bool {
     match tokio::fs::write(ULEDS_BRIGHTNESS_PATH, level.to_string()).await {
@@ -547,7 +565,9 @@ impl RgbService {
             let g = inner.lock().await;
             uleds_level(g.config.power, g.config.brightness)
         };
-        write_uleds_level(initial).await;
+        if write_uleds_level(initial).await {
+            record_uleds_level(initial);
+        }
 
         // Reads on /dev/uleds block until the desktop changes the brightness,
         // possibly forever.  Do NOT use tokio::fs here: it parks the read on
@@ -584,6 +604,7 @@ impl RgbService {
             {
                 let mut g = inner.lock().await;
                 let clamped = new_brightness.clamp(0, 100) as u32;
+                record_uleds_level(clamped);
                 // Echo of a level we published ourselves: nothing to do.
                 if clamped == uleds_level(g.config.power, g.config.brightness) {
                     continue;
@@ -652,7 +673,6 @@ impl RgbService {
         let mut mcu_sig: Option<[u8; HidPerKeyBackend::MCU_RECORD_LEN]> = None;
         let mut last_frame_at = std::time::Instant::now();
         let mut recent_keys: Vec<(f64, f64, f64)> = Vec::with_capacity(32);
-        let mut last_uleds_level: Option<u32> = None;
         let mut interactive_settle = InteractiveSettle::default();
         // Static per-key modes are written once; the keyboard firmware can then
         // overwrite them on its own (e.g. holding Fn lights only the Fn keys and
@@ -870,9 +890,7 @@ impl RgbService {
                 // Mirror GUI/CLI/tray brightness changes to the uleds LED so the
                 // desktop's keyboard-brightness slider/OSD stays in sync.
                 let level = uleds_level(snap.power, snap.brightness);
-                if last_uleds_level != Some(level) && write_uleds_level(level).await {
-                    last_uleds_level = Some(level);
-                }
+                sync_uleds_level(level).await;
                 last_per_key_rgb = None;
                 last_lamp_rgb = None;
                 last_sysfs_rgb = None;
@@ -1192,6 +1210,9 @@ impl RgbService {
                     };
                     if let (Some((arr, zc)), Some(ref hw)) = (sysfs_to_write, &hw_opt) {
                         hw.write_zones_rgb(&arr[..zc]);
+                        if hw.kbd_leds.is_some() {
+                            hw.write_kbd_brightness(1);
+                        }
                     }
                     if let (Some(lb_arr), Some(ref hw)) = (lb_to_write, &hw_opt) {
                         hw.write_lightbar_zones_rgb(&lb_arr);
@@ -1481,7 +1502,9 @@ impl RgbService {
 
         if !power || brightness == 0 {
             hw.write_kbd_brightness(0);
-            hw.write_all("000000");
+            if hw.kbd_leds.is_none() {
+                hw.write_all("000000");
+            }
             return;
         }
 
@@ -1497,7 +1520,9 @@ impl RgbService {
                 hw.write_zones_batch(&zone_colors);
             }
         } else {
-            hw.write_kbd_brightness(1);
+            if hw.kbd_leds.is_none() {
+                hw.write_kbd_brightness(1);
+            }
             if mode == "static" {
                 let scaler = (brightness as f64 / 100.0).clamp(0.0, 1.0);
                 let count = (hw.zone_count as usize).clamp(1, 8);
@@ -1515,6 +1540,11 @@ impl RgbService {
                     );
                 }
                 hw.write_zones_rgb(&scaled_rgb[..count]);
+            }
+            if hw.kbd_leds.is_some() {
+                // Linux led-class-multicolor only invokes brightness_set_blocking
+                // when brightness is written after multi_intensity (#620).
+                hw.write_kbd_brightness(1);
             }
         }
     }
@@ -1555,6 +1585,41 @@ impl RgbService {
             let mut g = inner.lock().await;
             g.last_lightbar_level = new_lb_level;
         }
+    }
+
+    /// Re-sync keyboard lighting after system resume without turning on a
+    /// keyboard that was switched off (in OMEN Space, by the desktop, or via
+    /// Fn+F4 before suspend) (#620).
+    pub fn reapply_after_resume(&self) {
+        let inner = self.inner.clone();
+        let wakeup = self.wakeup.clone();
+        tokio::spawn(async move {
+            // Run after hp-omen-extra's 500 ms post-resume flush so sysfs
+            // reflects whether the driver kept the keyboard off (e.g. Fn+F4).
+            tokio::time::sleep(std::time::Duration::from_millis(650)).await;
+            let (notify, publish_zero) = {
+                let mut g = inner.lock().await;
+                if !g.config.power || g.desktop_off {
+                    (false, true)
+                } else if g.hw.kbd_leds_all_off() {
+                    // Driver kept all LED zones off across resume (e.g. Fn+F4
+                    // off before sleep); mirror that as session-only desktop_off
+                    // so rgb.json is untouched and the backlight stays off.
+                    g.config.power = false;
+                    g.desktop_off = true;
+                    (false, true)
+                } else {
+                    g.dirty_state = true;
+                    (true, false)
+                }
+            };
+            if publish_zero {
+                sync_uleds_level(0).await;
+            }
+            if notify {
+                wakeup.notify_one();
+            }
+        });
     }
 }
 
@@ -2359,6 +2424,61 @@ mod uleds_tests {
         assert_eq!(uleds_level(true, 40), 40);
         assert_eq!(uleds_level(true, 100), 100);
         assert_eq!(uleds_level(true, 250), 100);
+    }
+
+    #[test]
+    fn kbd_leds_apply_state_commits_intensity_before_brightness_and_preserves_colors_when_off() {
+        let dir = std::env::temp_dir().join(format!("omen-rgb-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let leds_root = dir.join("class/leds");
+        let zones: Vec<_> = ["left", "center", "right", "wasd"]
+            .iter()
+            .map(|z| {
+                let zdir = leds_root.join(format!("hp::kbd_zoned_backlight-{}", z));
+                std::fs::create_dir_all(&zdir).unwrap();
+                std::fs::write(zdir.join("multi_intensity"), "0 0 0").unwrap();
+                std::fs::write(zdir.join("multi_index"), "red green blue").unwrap();
+                std::fs::write(zdir.join("brightness"), "0").unwrap();
+                std::fs::write(zdir.join("max_brightness"), "255").unwrap();
+                zdir
+            })
+            .collect();
+
+        let caps = crate::capabilities::detect("878A", "", "");
+        let hw = super::RgbHardware::detect_at(&dir, "878A", &caps, true);
+        let hid = super::HidPerKeyBackend::for_test(vec![], None, false);
+        let desktop = crate::desktop_rgb::DesktopRgbController::new();
+        let mut lb = -1;
+
+        let mut cfg = super::RgbConfig {
+            power: true,
+            brightness: 50,
+            colors: vec!["FF8000".to_string(); 8],
+            ..Default::default()
+        };
+        super::RgbService::apply_state_sync(&hw, &hid, &desktop, &cfg, &mut lb);
+        for z in &zones {
+            assert_eq!(
+                std::fs::read_to_string(z.join("multi_intensity")).unwrap(),
+                "127 64 0"
+            );
+            assert_eq!(
+                std::fs::read_to_string(z.join("brightness")).unwrap(),
+                "255"
+            );
+        }
+
+        cfg.power = false;
+        super::RgbService::apply_state_sync(&hw, &hid, &desktop, &cfg, &mut lb);
+        for z in &zones {
+            assert_eq!(
+                std::fs::read_to_string(z.join("multi_intensity")).unwrap(),
+                "127 64 0"
+            );
+            assert_eq!(std::fs::read_to_string(z.join("brightness")).unwrap(), "0");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

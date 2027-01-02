@@ -97,6 +97,7 @@ fn spawn_sleep_monitor(
     platform_service: platform::PlatformService,
     power_service: power::PowerService,
     undervolt_service: undervolt::UndervoltService,
+    rgb_service: rgb::RgbService,
 ) {
     tokio::spawn(async move {
         let Ok(conn) = zbus::Connection::system().await else {
@@ -131,6 +132,7 @@ fn spawn_sleep_monitor(
                 // target until the next reboot or a manual apply.
                 power_service.reapply_after_resume().await;
                 undervolt_service.reapply_after_resume().await;
+                rgb_service.reapply_after_resume();
             }
         }
     });
@@ -328,6 +330,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         platform_service.clone(),
         power_service.clone(),
         undervolt_service.clone(),
+        rgb_service.clone(),
     );
 
     info!("omen-space-daemon successfully registered all microservices & WMI diagnostic engines on D-Bus.");

@@ -121,6 +121,22 @@ impl KbdLeds {
             let _ = std::fs::write(dir.join("brightness"), level.to_string());
         }
     }
+
+    /// True when at least one keyboard LED zone exists and every existing zone
+    /// currently reports `brightness == 0` in sysfs.
+    pub fn all_off(&self) -> bool {
+        let mut saw_any = false;
+        for dir in self.zones.iter().flatten() {
+            saw_any = true;
+            let val = std::fs::read_to_string(dir.join("brightness"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok());
+            if val != Some(0) {
+                return false;
+            }
+        }
+        saw_any
+    }
 }
 
 /// `multi_index` lists the channel colours, e.g. `red green blue`.
@@ -533,6 +549,10 @@ impl RgbHardware {
             Some(ref leds) => leds.write_on(value > 0),
             None => self.write_brightness(value),
         }
+    }
+
+    pub fn kbd_leds_all_off(&self) -> bool {
+        self.kbd_leds.as_ref().is_some_and(KbdLeds::all_off)
     }
 
     /// Lightbar on/off on boards where the WMI zones drive the lightbar
@@ -1140,5 +1160,30 @@ mod tests {
         assert_eq!(parse_multi_index("red green"), None);
         assert_eq!(parse_multi_index("red red blue"), None);
         assert_eq!(parse_multi_index("red green blue white"), None);
+    }
+
+    #[test]
+    fn kbd_leds_all_off_reflects_sysfs_brightness() {
+        let sys = FakeSys::new("all_off");
+        let dirs: Vec<_> = FOUR_ZONE_LED_SUFFIXES
+            .iter()
+            .map(|z| sys.led(&format!("hp::kbd_zoned_backlight-{}", z), "red green blue"))
+            .collect();
+        let caps = crate::capabilities::detect("878A", "", "");
+        let hw = RgbHardware::detect_at(&sys.0, "878A", &caps, true);
+        assert!(hw.kbd_leds_all_off());
+
+        std::fs::write(dirs[2].join("brightness"), "255").unwrap();
+        assert!(!hw.kbd_leds_all_off());
+
+        let no_leds = RgbHardware {
+            driver_path: None,
+            is_new_driver: false,
+            zone_count: 4,
+            available: false,
+            board_id: "TEST".into(),
+            kbd_leds: None,
+        };
+        assert!(!no_leds.kbd_leds_all_off());
     }
 }
